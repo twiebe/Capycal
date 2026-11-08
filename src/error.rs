@@ -18,6 +18,9 @@ pub enum Error {
     #[error("CalDAV request failed: {0} failed with status 404 Not Found")]
     CalendarNotFound(&'static str),
 
+    #[error("JMAP request failed: {0}")]
+    Jmap(String),
+
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
