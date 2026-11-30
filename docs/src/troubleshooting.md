@@ -49,7 +49,7 @@ The calendar's address no longer exists on the server, for example after a serve
 
 ### "no calendar '...' on the server, choose it again or check jmap_calendar"
 
-The JMAP account no longer has a calendar with this id or name, for example after it was deleted or the server was migrated. Capycal looks the calendar up again every cycle, so one recreated under the same name is found by itself. Otherwise choose the calendar again in the sync in Settings (the old one shows "Not found on the server"), or put an id from `capycal --discover-jmap <server>` into `jmap_calendar`. A target that is gone has no events to remove, so changing the target of the sync removes nothing from it.
+The JMAP account no longer has a calendar with this id or name, for example after it was deleted or the server was migrated. Capycal looks the calendar up again every cycle, so if `jmap_calendar` holds the name (the app writes the id), one recreated under that name is found by itself. Otherwise choose the calendar again in the sync in Settings (the old one shows "Not found on the server"), or put an id from `capycal --discover-jmap <server>` into `jmap_calendar`. A target that is gone has no events to remove, so changing the target of the sync removes nothing from it.
 
 ### Blockers in the wrong place with a time condition
 

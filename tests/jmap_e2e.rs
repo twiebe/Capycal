@@ -296,6 +296,12 @@ impl Setup {
     }
 
     fn capycal(&self, args: &[&str]) -> String {
+        let (ok, text) = self.run(args);
+        assert!(ok, "capycal {args:?} failed:\n{text}");
+        text
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_capycal"))
             .arg("--config")
             .arg(self.dir.join("capycal.toml"))
@@ -307,8 +313,7 @@ impl Setup {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(output.status.success(), "capycal {args:?} failed:\n{text}");
-        text
+        (output.status.success(), text)
     }
 
     fn sync(&self) {
@@ -726,6 +731,26 @@ async fn test_purge_removes_only_the_copies_and_purge_all_everything() {
 
     setup.capycal(&["--purge-all", "sink", "--yes"]);
     assert!(setup.sink_events().await.is_empty());
+    setup.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a JMAP server, run `make test-jmap`"]
+async fn test_a_source_calendar_deleted_since_the_last_cycle_is_named() {
+    let setup = Setup::new("source-gone", true, true, "fields = [\"SUMMARY\"]").await;
+    setup
+        .server
+        .create_event(&setup.source, simple("e", "Planning"))
+        .await;
+    setup.sync();
+    assert_eq!(setup.sink_events().await.len(), 1);
+
+    setup.server.delete_calendar(&setup.source_name).await;
+    let (ok, text) = setup.run(&["--once"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("no calendar '"), "{text}");
+    // The copy stays until the sync is changed or its copies removed
+    assert_eq!(setup.sink_events().await.len(), 1);
     setup.cleanup().await;
 }
 

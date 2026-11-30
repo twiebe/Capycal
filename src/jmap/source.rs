@@ -77,7 +77,18 @@ impl EventSource for JmapSource {
             }
             Err(e) => return Err(e),
         };
+        if changes.changed.is_empty() && changes.destroyed.is_empty() {
+            state.sync_token = Some(changes.state);
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let before = self.client.known_calendar();
         let calendar = self.client.resolve_calendar().await?;
+        if before.is_some_and(|id| id != calendar) {
+            // Another calendar carries the name now: its events are no changes
+            warn!("JMAP calendar replaced, reading the whole calendar");
+            state.sync_token = None;
+            return self.fetch_all(state).await;
+        }
         let events = self.client.events(&changes.changed).await?;
         let mut removed = changes.destroyed;
         let mut changed = Vec::new();
@@ -363,6 +374,62 @@ mod tests {
         assert_eq!(events[0].href, "new");
         // An unreadable one loses its copy, as on a full sync
         assert_eq!(removed, ["deleted", "broken", "elsewhere", "gone", "moved"]);
+    }
+
+    fn changes_with(destroyed: &[&str]) -> ResponseTemplate {
+        answer(
+            "CalendarEvent/changes",
+            json!({ "created": [], "updated": [], "destroyed": destroyed, "newState": "s2" }),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_a_calendar_deleted_meanwhile_is_reported_and_the_state_kept() {
+        let server = server().await;
+        post("CalendarEvent/changes")
+            .respond_with(changes_with(&["a"]))
+            .mount(&server)
+            .await;
+        post("Calendar/get")
+            .respond_with(answer("Calendar/get", json!({ "list": [] })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let mut state = SyncState {
+            sync_token: Some("s1".to_string()),
+            ..Default::default()
+        };
+        let err = JmapSource::new(client(&server))
+            .fetch_changes(&mut state)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::JmapCalendarNotFound(_)), "{err}");
+        assert_eq!(state.sync_token.as_deref(), Some("s1"));
+    }
+
+    #[tokio::test]
+    async fn test_no_changes_need_no_calendar_lookup() {
+        let server = server().await;
+        post("CalendarEvent/changes")
+            .respond_with(changes_with(&[]))
+            .mount(&server)
+            .await;
+        post("Calendar/get")
+            .respond_with(answer("Calendar/get", json!({ "list": [] })))
+            .with_priority(1)
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut state = SyncState {
+            sync_token: Some("s1".to_string()),
+            ..Default::default()
+        };
+        let (events, removed) = JmapSource::new(client(&server))
+            .fetch_changes(&mut state)
+            .await
+            .unwrap();
+        assert!(events.is_empty() && removed.is_empty());
+        assert_eq!(state.sync_token.as_deref(), Some("s2"));
     }
 
     #[tokio::test]

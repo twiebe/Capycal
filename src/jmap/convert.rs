@@ -946,6 +946,12 @@ fn vevent_lines(event: &Map<String, Value>, uid: &str, head: Vec<String>) -> Res
     {
         if let (Some(name), Some(value)) = (property[0].as_str(), property[3].as_str()) {
             let name = name.to_uppercase();
+            // A name of its own could end the VEVENT early
+            if matches!(name.as_str(), "BEGIN" | "END")
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                continue;
+            }
             if !lines.iter().any(|l| ical::property_name(l) == name) {
                 lines.push(format!("{name}:{value}"));
             }
@@ -1492,6 +1498,14 @@ mod tests {
             ical.contains("ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:p@x.test"),
             "{ical}"
         );
+
+        let early_end = json!({
+            "uid": "u", "start": "2026-11-10T09:00:00",
+            "iCalendar": {"properties": [["end", {}, "unknown", "VEVENT"], ["x-a;b", {}, "unknown", "c"]]}
+        });
+        let ical = to_ical(&early_end).unwrap();
+        assert_eq!(ical.matches("END:VEVENT").count(), 1, "{ical}");
+        assert!(!ical.contains("X-A;B"), "{ical}");
     }
 
     #[test]

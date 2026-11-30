@@ -216,6 +216,11 @@ impl JmapClient {
         self.resolve_calendar().await
     }
 
+    /// The calendar's id as last looked up, if it was.
+    pub fn known_calendar(&self) -> Option<String> {
+        self.calendar_id.lock().unwrap().clone()
+    }
+
     /// Look the calendar up again on the server.
     pub async fn resolve_calendar(&self) -> Result<String> {
         let list = self.calendars().await;
@@ -345,20 +350,22 @@ impl JmapClient {
     /// messages stay off, the JMAP default.
     pub async fn create(&self, event: Map<String, Value>) -> Result<(String, String)> {
         let calendar = self.calendar_id().await?;
-        match self.create_in(&calendar, event.clone()).await {
-            Err(e @ Error::Jmap(_)) => match self.moved(&calendar).await? {
-                Some(now) => self.create_in(&now, event).await,
-                None => Err(e),
+        match self.create_in(&calendar, event.clone()).await? {
+            Ok(created) => Ok(created),
+            Err(rejected) => match self.moved(&calendar).await {
+                Ok(Some(now)) => self.create_in(&now, event).await?,
+                Err(gone @ Error::JmapCalendarNotFound(_)) => Err(gone),
+                _ => Err(rejected),
             },
-            result => result,
         }
     }
 
+    /// Outer error: the call failed; inner: the server refused the create.
     async fn create_in(
         &self,
         calendar: &str,
         mut event: Map<String, Value>,
-    ) -> Result<(String, String)> {
+    ) -> Result<Result<(String, String)>> {
         event.insert("calendarIds".to_string(), json!({ calendar: true }));
         // A create the server got but did not answer would come twice: a
         // failed put finds it by its UID next cycle instead
@@ -370,41 +377,43 @@ impl JmapClient {
             )
             .await?;
         if let Some(created) = answer["created"].get("e") {
-            return Ok((text_of(created, "id")?, stamp(created)));
+            return Ok(Ok((text_of(created, "id")?, stamp(created))));
         }
-        Err(set_error("create", &answer["notCreated"]["e"]))
+        Ok(Err(set_error("create", &answer["notCreated"]["e"])))
     }
 
     /// Change an event and put it into this calendar, false if it is gone.
     pub async fn update(&self, id: &str, patch: Map<String, Value>) -> Result<Option<String>> {
         let calendar = self.calendar_id().await?;
-        match self.update_in(&calendar, id, patch.clone()).await {
-            Err(e @ Error::Jmap(_)) => match self.moved(&calendar).await? {
-                Some(now) => self.update_in(&now, id, patch).await,
-                None => Err(e),
+        match self.update_in(&calendar, id, patch.clone()).await? {
+            Ok(updated) => Ok(updated),
+            Err(rejected) => match self.moved(&calendar).await {
+                Ok(Some(now)) => self.update_in(&now, id, patch).await?,
+                Err(gone @ Error::JmapCalendarNotFound(_)) => Err(gone),
+                _ => Err(rejected),
             },
-            result => result,
         }
     }
 
+    /// Outer error: the call failed; inner: the server refused the update.
     async fn update_in(
         &self,
         calendar: &str,
         id: &str,
         mut patch: Map<String, Value>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Result<Option<String>>> {
         patch.insert("calendarIds".to_string(), json!({ calendar: true }));
         let answer = self
             .call("CalendarEvent/set", json!({ "update": { id: patch } }))
             .await?;
         if let Some(updated) = answer["updated"].get(id) {
-            return Ok(Some(stamp(updated)));
+            return Ok(Ok(Some(stamp(updated))));
         }
         let failure = &answer["notUpdated"][id];
         if failure["type"] == "notFound" {
-            return Ok(None);
+            return Ok(Ok(None));
         }
-        Err(set_error("update", failure))
+        Ok(Err(set_error("update", failure)))
     }
 
     /// Delete an event; one already gone counts as deleted.
@@ -827,5 +836,69 @@ mod tests {
             .await;
         let err = client(&server, "c1").create(Map::new()).await.unwrap_err();
         assert!(err.to_string().contains("503"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_an_update_follows_a_replaced_calendar_and_a_failed_call_is_kept() {
+        let server = MockServer::start().await;
+        mount_session(&server).await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("Calendar/get"))
+            .respond_with(answer(
+                "Calendar/get",
+                json!({ "list": [{ "id": "c1", "name": "Work" }] }),
+            ))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("Calendar/get"))
+            .respond_with(answer(
+                "Calendar/get",
+                json!({ "list": [{ "id": "c9", "name": "Work" }] }),
+            ))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"c1\":true"))
+            .respond_with(answer(
+                "CalendarEvent/set",
+                json!({ "notUpdated": { "e1": { "type": "invalidProperties" } } }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"c9\":true"))
+            .and(body_string_contains("\"e1\""))
+            .respond_with(answer(
+                "CalendarEvent/set",
+                json!({ "updated": { "e1": null } }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"e2\""))
+            .respond_with(ResponseTemplate::new(400).set_body_string("broken"))
+            .mount(&server)
+            .await;
+
+        let c = client(&server, "Work");
+        assert!(c.update("e1", Map::new()).await.unwrap().is_some());
+        // A call that failed is no reason to look the calendar up
+        let gets = || async {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| String::from_utf8_lossy(&r.body).contains("Calendar/get"))
+                .count()
+        };
+        let before = gets().await;
+        let err = c.update("e2", Map::new()).await.unwrap_err();
+        assert!(err.to_string().contains("broken"), "{err}");
+        assert_eq!(gets().await, before);
     }
 }
