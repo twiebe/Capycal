@@ -216,10 +216,7 @@ impl JmapClient {
                     .collect();
                 match named[..] {
                     [one] => id_of(one).ok_or_else(|| Error::Jmap("calendar without id".into())),
-                    [] => Err(Error::Jmap(format!(
-                        "no calendar '{}' on the server, choose it again or check jmap_calendar",
-                        self.calendar
-                    ))),
+                    [] => Err(Error::JmapCalendarNotFound(self.calendar.clone())),
                     _ => Err(Error::Jmap(format!(
                         "several calendars are named '{}', use the id",
                         self.calendar
@@ -576,6 +573,10 @@ mod tests {
         let err = client(&server, "Twin").calendar_id().await.unwrap_err();
         assert!(err.to_string().contains("use the id"), "{err}");
         let err = client(&server, "None").calendar_id().await.unwrap_err();
+        assert!(
+            matches!(&err, Error::JmapCalendarNotFound(c) if c == "None"),
+            "{err}"
+        );
         assert!(err.to_string().contains("no calendar 'None'"), "{err}");
     }
 

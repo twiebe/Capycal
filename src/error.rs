@@ -21,6 +21,12 @@ pub enum Error {
     #[error("JMAP request failed: {0}")]
     Jmap(String),
 
+    /// The account has no JMAP calendar of this id or name, so it has no events.
+    #[error(
+        "JMAP request failed: no calendar '{0}' on the server, choose it again or check jmap_calendar"
+    )]
+    JmapCalendarNotFound(String),
+
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 

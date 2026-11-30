@@ -731,6 +731,23 @@ async fn test_purge_removes_only_the_copies_and_purge_all_everything() {
 
 #[tokio::test]
 #[ignore = "needs a JMAP server, run `make test-jmap`"]
+async fn test_purge_passes_a_target_calendar_that_is_gone() {
+    let setup = Setup::new("purge-gone", true, true, "fields = [\"SUMMARY\"]").await;
+    setup
+        .server
+        .create_event(&setup.source, simple("e", "Planning"))
+        .await;
+    setup.sync();
+    assert_eq!(setup.sink_events().await.len(), 1);
+
+    // Replaced on the server, as by a migration: the configured id is gone
+    setup.server.delete_calendar(&setup.sink_name).await;
+    setup.capycal(&["--purge", "test"]);
+    setup.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a JMAP server, run `make test-jmap`"]
 async fn test_calendar_named_instead_of_id() {
     let setup = Setup::new("by-name", true, true, "fields = [\"SUMMARY\"]").await;
     setup.edit_config(

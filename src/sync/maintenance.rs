@@ -237,8 +237,7 @@ fn find_sync<'a>(config: &'a Config, sync_name: &str) -> Result<&'a SyncConfig> 
 async fn marked_events(sink: &AnySink, sync_name: &str, source_name: &str) -> Result<Vec<String>> {
     match sink.list_synced(sync_name, source_name).await {
         Ok(events) => Ok(events.into_iter().map(|e| e.href).collect()),
-        // A CalDAV calendar that is gone (moved on the server) keeps no events to remove
-        Err(Error::SinkEvents { source, .. }) if matches!(*source, Error::CalendarNotFound(_)) => {
+        Err(Error::SinkEvents { source, .. }) if calendar_gone(&source) => {
             warn!(
                 sync = sync_name,
                 "target calendar not found, no events to remove"
@@ -274,6 +273,15 @@ async fn eventkit_delete(
     .await
     .map_err(|e| Error::EventKit(e.to_string()))?;
     gone_is_empty(deleted, (0, 0))
+}
+
+/// A CalDAV or JMAP calendar that is gone (moved or replaced on the server)
+/// keeps no events to remove.
+fn calendar_gone(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::CalendarNotFound(_) | Error::JmapCalendarNotFound(_)
+    )
 }
 
 /// A Calendar.app calendar that is gone keeps no events to remove.
@@ -362,6 +370,13 @@ pub(crate) mod tests {
     use crate::cli::tests::{caldav_config, state_dir};
     use wiremock::matchers::{body_string_contains, header, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn test_a_caldav_or_jmap_calendar_that_is_gone_has_no_events_to_remove() {
+        assert!(calendar_gone(&Error::CalendarNotFound("PROPFIND (list)")));
+        assert!(calendar_gone(&Error::JmapCalendarNotFound("old".into())));
+        assert!(!calendar_gone(&Error::Jmap("401 Unauthorized".into())));
+    }
 
     #[test]
     fn test_a_gone_calendar_app_calendar_has_no_events_to_remove() {
