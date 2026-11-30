@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use capycal::{CalendarConfig, CalendarInfo, Config, DiscoveredCalendar, calendar_key};
+use capycal::{CalendarConfig, CalendarInfo, Config, DiscoveredCalendar, Protocol, calendar_key};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -21,11 +21,8 @@ pub enum Listing<T> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerItem {
+    /// The calendar's own name; the group says where it is.
     pub label: String,
-    /// The calendar's own name, without where it is.
-    pub title: String,
-    /// The Calendar.app account (source) it belongs to.
-    pub section: Option<String>,
     pub enabled: bool,
     pub hint: Option<&'static str>,
     pub selected: bool,
@@ -33,10 +30,20 @@ pub struct PickerItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerGroup {
+    /// The account: a configured one, or one of Calendar.app.
     pub title: String,
+    /// Where the account is: "CalDAV", "JMAP" or "Calendar.app".
+    pub tag: Option<&'static str>,
     pub items: Vec<PickerItem>,
     /// "Loading…" or why the calendars could not be listed.
     pub status: Option<String>,
+}
+
+impl PickerGroup {
+    /// The tag to show after the title, unless the title says it already.
+    pub fn shown_tag(&self) -> Option<String> {
+        self.tag.filter(|t| *t != self.title).map(str::to_string)
+    }
 }
 
 /// A picked calendar: an existing entry or a new one to add.
@@ -50,7 +57,7 @@ pub struct CalendarChoice {
 /// One item and what choosing it means.
 struct Entry {
     label: String,
-    title: String,
+    /// The Calendar.app account (source) it belongs to.
     section: Option<String>,
     writable: bool,
     hint: Option<&'static str>,
@@ -60,14 +67,37 @@ struct Entry {
     proposal: (String, CalendarConfig),
 }
 
+/// The entries of a group: title, tag, status, entries.
+type Group = (String, Option<&'static str>, Option<String>, Vec<Entry>);
+
 pub struct CalendarPicker {
-    accounts: Vec<(String, Listing<DiscoveredCalendar>)>,
+    accounts: Vec<(String, Protocol, Listing<DiscoveredCalendar>)>,
     calendar_app: Option<Listing<CalendarInfo>>,
     configured: HashMap<String, CalendarConfig>,
 }
 
 pub const CALENDAR_APP: &str = "Calendar.app";
 pub const FEEDS: &str = "Feeds";
+/// Calendar.app's calendars that belong to no account.
+pub const ON_MY_MAC: &str = "On My Mac";
+
+fn protocol_tag(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Caldav => "CalDAV",
+        Protocol::Jmap => "JMAP",
+    }
+}
+
+/// Configured accounts with their protocol, by name.
+fn accounts_of(config: &Config) -> Vec<(String, Protocol)> {
+    let mut accounts: Vec<(String, Protocol)> = config
+        .accounts
+        .iter()
+        .map(|(name, a)| (name.clone(), a.protocol))
+        .collect();
+    accounts.sort_by_key(|(n, _)| n.to_lowercase());
+    accounts
+}
 
 pub const FEED_INVALID: &str = "Paste the address, starting with https:// or webcal://";
 
@@ -113,12 +143,10 @@ fn is_listed(calendar: &CalendarConfig, found: &DiscoveredCalendar) -> bool {
 
 impl CalendarPicker {
     pub fn new(config: &Config, with_calendar_app: bool) -> Self {
-        let mut accounts: Vec<String> = config.accounts.keys().cloned().collect();
-        accounts.sort();
         Self {
-            accounts: accounts
+            accounts: accounts_of(config)
                 .into_iter()
-                .map(|a| (a, Listing::Loading))
+                .map(|(a, p)| (a, p, Listing::Loading))
                 .collect(),
             calendar_app: with_calendar_app.then_some(Listing::Loading),
             configured: config.calendars.clone(),
@@ -126,7 +154,7 @@ impl CalendarPicker {
     }
 
     pub fn set_account_listing(&mut self, account: &str, listing: Listing<DiscoveredCalendar>) {
-        if let Some((_, l)) = self.accounts.iter_mut().find(|(a, _)| a == account) {
+        if let Some((_, _, l)) = self.accounts.iter_mut().find(|(a, _, _)| a == account) {
             *l = listing;
         }
     }
@@ -140,28 +168,28 @@ impl CalendarPicker {
     /// Follow a changed config: listings of remaining accounts stay, new
     /// accounts start loading.
     pub fn rebase(&mut self, config: &Config) {
-        let mut accounts: Vec<String> = config.accounts.keys().cloned().collect();
-        accounts.sort();
         let mut old = std::mem::take(&mut self.accounts);
-        self.accounts = accounts
+        self.accounts = accounts_of(config)
             .into_iter()
-            .map(|a| match old.iter().position(|(o, _)| *o == a) {
-                Some(i) => old.swap_remove(i),
-                None => (a, Listing::Loading),
-            })
+            .map(
+                |(a, p)| match old.iter().position(|(o, op, _)| *o == a && *op == p) {
+                    Some(i) => old.swap_remove(i),
+                    None => (a, p, Listing::Loading),
+                },
+            )
             .collect();
         self.configured = config.calendars.clone();
     }
 
     /// List every account and Calendar.app again; returns the accounts.
     pub fn refresh(&mut self) -> Vec<String> {
-        for (_, listing) in &mut self.accounts {
+        for (_, _, listing) in &mut self.accounts {
             *listing = Listing::Loading;
         }
         if self.calendar_app.is_some() {
             self.calendar_app = Some(Listing::Loading);
         }
-        self.accounts.iter().map(|(a, _)| a.clone()).collect()
+        self.accounts.iter().map(|(a, _, _)| a.clone()).collect()
     }
 
     pub fn has_calendar_app(&self) -> bool {
@@ -172,16 +200,17 @@ impl CalendarPicker {
     pub fn accounts_to_discover(&self) -> Vec<String> {
         self.accounts
             .iter()
-            .filter(|(_, l)| matches!(l, Listing::Loading))
-            .map(|(a, _)| a.clone())
+            .filter(|(_, _, l)| matches!(l, Listing::Loading))
+            .map(|(a, _, _)| a.clone())
             .collect()
     }
 
     pub fn groups(&self, role: Role, current: Option<&str>) -> Vec<PickerGroup> {
         self.entries()
             .into_iter()
-            .map(|(title, status, entries)| PickerGroup {
+            .map(|(title, tag, status, entries)| PickerGroup {
                 title,
+                tag,
                 status,
                 items: entries
                     .into_iter()
@@ -190,8 +219,6 @@ impl CalendarPicker {
                         PickerItem {
                             selected: e.key.is_some() && e.key.as_deref() == current,
                             label: e.label,
-                            title: e.title,
-                            section: e.section,
                             enabled: !read_only,
                             hint: if read_only { Some("Read-only") } else { e.hint },
                         }
@@ -206,7 +233,7 @@ impl CalendarPicker {
             .entries()
             .into_iter()
             .nth(group)
-            .and_then(|(_, _, entries)| entries.into_iter().nth(item))
+            .and_then(|(_, _, _, entries)| entries.into_iter().nth(item))
             .expect("a shown item");
         match entry.key {
             Some(key) => CalendarChoice {
@@ -252,11 +279,10 @@ impl CalendarPicker {
             .filter(|(_, c)| filter(c))
             .map(|(k, _)| k)
             .collect();
-        keys.sort();
+        keys.sort_by_key(|k| k.to_lowercase());
         keys.into_iter()
             .map(|k| Entry {
                 label: k.clone(),
-                title: k.clone(),
                 section: None,
                 writable: true,
                 hint,
@@ -266,9 +292,11 @@ impl CalendarPicker {
             .collect()
     }
 
-    fn entries(&self) -> Vec<(String, Option<String>, Vec<Entry>)> {
+    /// Every account by name, configured ones and those of Calendar.app
+    /// alike, then the feeds.
+    fn entries(&self) -> Vec<Group> {
         let mut groups = Vec::new();
-        for (account, listing) in &self.accounts {
+        for (account, protocol, listing) in &self.accounts {
             let of_account = |c: &CalendarConfig| c.account.as_deref() == Some(account.as_str());
             let entries = match listing {
                 Listing::Loaded(found) => {
@@ -300,7 +328,6 @@ impl CalendarPicker {
                                         concurrency: capycal::DEFAULT_CONCURRENCY,
                                     },
                                 ),
-                                title: display.clone(),
                                 section: None,
                                 label: display,
                                 writable: cal.writable,
@@ -319,7 +346,12 @@ impl CalendarPicker {
                 }
                 _ => self.known(of_account, None),
             };
-            groups.push((account.clone(), Self::status(listing), entries));
+            groups.push((
+                account.clone(),
+                Some(protocol_tag(*protocol)),
+                Self::status(listing),
+                entries,
+            ));
         }
         if let Some(listing) = &self.calendar_app {
             let entries = match listing {
@@ -333,17 +365,15 @@ impl CalendarPicker {
                             .iter()
                             .find(|(_, c)| {
                                 c.eventkit_calendar.as_deref().is_some_and(|id| {
-                                    id == cal.identifier || Some(id) == account_title.as_deref()
+                                    id == cal.identifier
+                                        || id == cal.title
+                                        || Some(id) == account_title.as_deref()
                                 })
                             })
                             .map(|(k, _)| k.clone());
                         let source = cal.source.as_deref().unwrap_or("local");
                         Entry {
-                            label: match &cal.source {
-                                Some(s) => format!("{} ({s})", cal.title),
-                                None => cal.title.clone(),
-                            },
-                            title: cal.title.clone(),
+                            label: cal.title.clone(),
                             section: cal.source.clone(),
                             writable: cal.writable,
                             hint: None,
@@ -364,14 +394,21 @@ impl CalendarPicker {
                     .collect::<Vec<_>>(),
                 _ => self.known(|c| c.eventkit_calendar.is_some(), None),
             };
-            // By account, as Calendar.app shows them, then by name
+            // A group per account, as Calendar.app shows them
             let mut entries = entries;
-            entries.sort_by_key(|e| {
-                (
-                    e.section.as_deref().unwrap_or_default().to_lowercase(),
-                    e.title.to_lowercase(),
-                )
-            });
+            entries.sort_by_key(|e| e.label.to_lowercase());
+            if let Listing::Loaded(_) = listing {
+                let mut sections: Vec<Option<String>> =
+                    entries.iter().map(|e| e.section.clone()).collect();
+                sections.sort();
+                sections.dedup();
+                for section in sections {
+                    let (of, rest) = entries.into_iter().partition(|e| e.section == section);
+                    entries = rest;
+                    let title = section.unwrap_or_else(|| ON_MY_MAC.to_string());
+                    groups.push((title, Some(CALENDAR_APP), None, of));
+                }
+            }
             if let Listing::Loaded(found) = listing {
                 // Matched like EventKitClient::find_calendar does
                 let lists = |id: &str| {
@@ -389,14 +426,23 @@ impl CalendarPicker {
                     Some("Not found in Calendar.app"),
                 ));
             }
-            groups.push((CALENDAR_APP.to_string(), Self::status(listing), entries));
+            // While loading, or what Calendar.app no longer lists
+            if !entries.is_empty() || !matches!(listing, Listing::Loaded(_)) {
+                groups.push((
+                    CALENDAR_APP.to_string(),
+                    Some(CALENDAR_APP),
+                    Self::status(listing),
+                    entries,
+                ));
+            }
         }
+        groups.sort_by_cached_key(|(title, tag, _, _)| (title.to_lowercase(), *tag));
         let mut feeds = self.known(|c| c.is_ics(), None);
         for feed in &mut feeds {
             feed.writable = false;
         }
         if !feeds.is_empty() {
-            groups.push((FEEDS.to_string(), None, feeds));
+            groups.push((FEEDS.to_string(), None, None, feeds));
         }
         groups
     }
@@ -502,6 +548,33 @@ mod tests {
     }
 
     #[test]
+    fn test_calendar_app_selects_a_calendar_configured_by_name() {
+        let mut cfg = config();
+        cfg.calendars.insert(
+            "family".into(),
+            toml::from_str("eventkit_calendar = \"Family\"").unwrap(),
+        );
+        let mut picker = CalendarPicker::new(&cfg, true);
+        picker.set_calendar_app_listing(Listing::Loaded(vec![CalendarInfo {
+            title: "Family".into(),
+            source: Some("iCloud".into()),
+            identifier: "ID-1".into(),
+            writable: true,
+        }]));
+        let groups = picker.groups(Role::Target, Some("family"));
+        let shown: Vec<(&str, &str, bool)> = groups
+            .iter()
+            .filter(|g| g.tag == Some(CALENDAR_APP))
+            .flat_map(|g| {
+                g.items
+                    .iter()
+                    .map(|i| (g.title.as_str(), i.label.as_str(), i.selected))
+            })
+            .collect();
+        assert_eq!(shown, [("iCloud", "Family", true)]);
+    }
+
+    #[test]
     fn test_calendar_app_group() {
         let mut picker = CalendarPicker::new(&config(), true);
         picker.set_calendar_app_listing(Listing::Loaded(vec![CalendarInfo {
@@ -511,9 +584,12 @@ mod tests {
             writable: true,
         }]));
         let groups = picker.groups(Role::Target, None);
-        assert_eq!(groups[1].title, "Calendar.app");
-        assert_eq!(groups[1].items[0].label, "Family (iCloud)");
-        let choice = picker.choose(1, 0);
+        assert_eq!(
+            (groups[0].title.as_str(), groups[0].tag),
+            ("iCloud", Some(CALENDAR_APP))
+        );
+        assert_eq!(groups[0].items[0].label, "Family");
+        let choice = picker.choose(0, 0);
         assert_eq!(choice.key, "icloud_family");
         assert_eq!(choice.calendar.eventkit_calendar.as_deref(), Some("ID-1"));
     }
@@ -540,52 +616,76 @@ mod tests {
             writable: true,
         }]));
         let groups = picker.groups(Role::Target, Some("gone"));
-        let items: Vec<(&str, Option<&str>)> = groups[1]
-            .items
+        let items: Vec<(&str, &str, Option<&str>, bool)> = groups
             .iter()
-            .map(|i| (i.label.as_str(), i.hint))
+            .filter(|g| g.tag == Some(CALENDAR_APP))
+            .flat_map(|g| {
+                g.items
+                    .iter()
+                    .map(|i| (g.title.as_str(), i.label.as_str(), i.hint, i.selected))
+            })
             .collect();
         assert_eq!(
             items,
             [
-                ("Family (iCloud)", None),
-                ("gone", Some("Not found in Calendar.app"))
+                (
+                    CALENDAR_APP,
+                    "gone",
+                    Some("Not found in Calendar.app"),
+                    true
+                ),
+                ("iCloud", "Family", None, false),
             ]
         );
-        assert!(groups[1].items[1].selected);
     }
 
     #[test]
-    fn test_calendar_app_sorted_by_account_then_name() {
+    fn test_accounts_of_every_kind_by_name_with_their_tag() {
         let mut picker = CalendarPicker::new(&config(), true);
-        let cal = |title: &str, source: &str| CalendarInfo {
+        let cal = |title: &str, source: Option<&str>| CalendarInfo {
             title: title.into(),
-            source: Some(source.into()),
-            identifier: format!("{source}-{title}"),
+            source: source.map(str::to_string),
+            identifier: format!("{source:?}-{title}"),
             writable: true,
         };
         picker.set_calendar_app_listing(Listing::Loaded(vec![
-            cal("Work", "iCloud"),
-            cal("Calendar", "Exchange"),
-            cal("family", "iCloud"),
+            cal("Work", Some("iCloud")),
+            cal("Calendar", Some("Exchange")),
+            cal("family", Some("iCloud")),
+            cal("Local", None),
+            cal("Team", Some("work")),
         ]));
-        let items = &picker.groups(Role::Source, None)[1].items;
-        let shown: Vec<(&str, Option<&str>)> = items
+        picker.set_account_listing(
+            "work",
+            Listing::Loaded(vec![found("/b/", "b", true), found("/A/", "A", true)]),
+        );
+        let groups = picker.groups(Role::Source, None);
+        let shown: Vec<(&str, Option<&str>, Vec<&str>)> = groups
             .iter()
-            .map(|i| (i.title.as_str(), i.section.as_deref()))
+            .map(|g| {
+                let items = g.items.iter().map(|i| i.label.as_str()).collect();
+                (g.title.as_str(), g.tag, items)
+            })
             .collect();
         assert_eq!(
             shown,
             [
-                ("Calendar", Some("Exchange")),
-                ("family", Some("iCloud")),
-                ("Work", Some("iCloud"))
+                ("Exchange", Some(CALENDAR_APP), vec!["Calendar"]),
+                ("iCloud", Some(CALENDAR_APP), vec!["family", "Work"]),
+                (ON_MY_MAC, Some(CALENDAR_APP), vec!["Local"]),
+                // The same name in Calendar.app and here: the tag tells them apart
+                ("work", Some("CalDAV"), vec!["A", "b", "team"]),
+                ("work", Some(CALENDAR_APP), vec!["Team"]),
             ]
         );
         // Choosing follows the shown order
         assert_eq!(
-            picker.choose(1, 2).calendar.eventkit_calendar.as_deref(),
-            Some("iCloud-Work")
+            picker.choose(1, 1).calendar.eventkit_calendar.as_deref(),
+            Some("Some(\"iCloud\")-Work")
+        );
+        assert_eq!(
+            picker.choose(3, 0).calendar.url.as_deref(),
+            Some("https://x/A/")
         );
     }
 

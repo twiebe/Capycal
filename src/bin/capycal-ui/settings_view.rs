@@ -8,7 +8,7 @@ use crate::account_form::AccountForm;
 use crate::backend::{Command, Problem, Update};
 use crate::picker::CalendarChoice;
 use crate::picker::{
-    CALENDAR_APP, CalendarPicker, FEED_INVALID, FEEDS, Listing, Role, feed_key, feed_url_valid,
+    CALENDAR_APP, CalendarPicker, FEED_INVALID, Listing, Role, feed_key, feed_url_valid,
 };
 use crate::settings::{Confirm, Selection, Settings};
 use crate::settings::{Edit, SettingsChange};
@@ -128,6 +128,8 @@ pub struct PopupItem {
     pub header: bool,
     /// A note with the item: why it is off, or what it does.
     pub hint: Option<String>,
+    /// A small pill after a group title: where the account is.
+    pub tag: Option<String>,
 }
 
 /// The large image above a wizard step's title.
@@ -169,6 +171,8 @@ pub struct Choice {
     pub icon: Option<ChoiceIcon>,
     /// A group title, not choosable.
     pub header: bool,
+    /// A small pill after a group title: where the account is.
+    pub tag: Option<String>,
     pub enabled: bool,
     /// Why it is disabled, such as "read-only".
     pub hint: Option<String>,
@@ -1308,6 +1312,7 @@ impl SettingsScreen {
             enabled,
             header,
             hint: hint.map(str::to_string),
+            tag: None,
         };
         if current.is_empty() {
             // Nothing chosen yet: say so instead of showing the first group
@@ -1321,7 +1326,10 @@ impl SettingsScreen {
             .into_iter()
             .enumerate()
         {
-            items.push(item(&group.title, false, true, None));
+            items.push(PopupItem {
+                tag: group.shown_tag(),
+                ..item(&group.title, false, true, None)
+            });
             targets.push(PopupTarget::None);
             if let Some(status) = &group.status {
                 items.push(item(status, false, false, None));
@@ -1501,12 +1509,14 @@ impl SettingsScreen {
 
         // Each transform is a step; "+" between the steps inserts one there
         let mut add = vec![PopupItem {
+            tag: None,
             title: "+".to_string(),
             enabled: false,
             header: true,
             hint: None,
         }];
         add.extend(ACTIONS.iter().map(|a| PopupItem {
+            tag: None,
             title: a.title.to_string(),
             enabled: true,
             header: false,
@@ -1514,12 +1524,14 @@ impl SettingsScreen {
         }));
         // Then common steps, filled in
         add.push(PopupItem {
+            tag: None,
             title: "Common steps".to_string(),
             enabled: false,
             header: true,
             hint: None,
         });
         add.extend(TEMPLATES.iter().map(|t| PopupItem {
+            tag: None,
             title: t.title.to_string(),
             enabled: true,
             header: false,
@@ -1831,6 +1843,7 @@ impl SettingsScreen {
                 items: SUBJECTS
                     .iter()
                     .map(|(_, label)| PopupItem {
+                        tag: None,
                         title: label.to_string(),
                         enabled: true,
                         header: false,
@@ -1860,6 +1873,7 @@ impl SettingsScreen {
                 items: tests(subject)
                     .iter()
                     .map(|title| PopupItem {
+                        tag: None,
                         title: title.to_string(),
                         enabled: true,
                         header: false,
@@ -2064,6 +2078,7 @@ impl SettingsScreen {
         let mut items: Vec<PopupItem> = LOG_LEVELS
             .iter()
             .map(|level| PopupItem {
+                tag: None,
                 title: format!("{}{}", level[..1].to_uppercase(), &level[1..]),
                 enabled: true,
                 header: false,
@@ -2075,6 +2090,7 @@ impl SettingsScreen {
         if selected.is_none() {
             selected = Some(items.len());
             items.push(PopupItem {
+                tag: None,
                 title: format!("Custom: {current}"),
                 enabled: false,
                 header: false,
@@ -2502,7 +2518,7 @@ impl SettingsScreen {
                     .map(|a| Reply::Send(Command::DiscoverAccount(a)))
                     .collect();
                 // A wizard for CalDAV does not read (and ask for) Calendar.app
-                if self.picker.has_calendar_app() && self.wizard_shows(CALENDAR_APP) {
+                if self.picker.has_calendar_app() && self.wizard_shows(Some(CALENDAR_APP)) {
                     replies.push(Reply::Send(Command::ListCalendarApp));
                 }
                 replies.push(Reply::Show);
@@ -3090,35 +3106,26 @@ impl SettingsScreen {
         let mut notes = Vec::new();
         let source = self.wizard.as_ref().and_then(|w| w.source.as_ref());
         for (g, group) in self.picker.groups(role, None).into_iter().enumerate() {
-            if !self.wizard_shows(&group.title) {
+            if !self.wizard_shows(group.tag) {
                 continue;
             }
             if let Some(status) = &group.status {
                 notes.push(format!("{}: {status}", group.title));
             }
-            // Calendar.app's calendars under their account, as there
-            let calendar_app = group.title == CALENDAR_APP;
-            let mut section = None;
+            if group.items.is_empty() {
+                continue;
+            }
+            items.push(Choice {
+                title: group.title.clone(),
+                header: true,
+                tag: group.shown_tag(),
+                ..Choice::default()
+            });
+            choices.push(None);
             for (i, item) in group.items.into_iter().enumerate() {
                 let choice = self.picker.choose(g, i);
                 // The source stays in its place, greyed out
                 let is_source = role == Role::Target && source == Some(&choice.calendar);
-                let header = if calendar_app {
-                    item.section
-                        .clone()
-                        .unwrap_or_else(|| "On My Mac".to_string())
-                } else {
-                    group.title.clone()
-                };
-                if section.as_ref() != Some(&header) {
-                    items.push(Choice {
-                        title: header.clone(),
-                        header: true,
-                        ..Choice::default()
-                    });
-                    choices.push(None);
-                    section = Some(header);
-                }
                 let enabled = item.enabled && !is_source;
                 let hint = if is_source {
                     Some("the source".to_string())
@@ -3126,7 +3133,7 @@ impl SettingsScreen {
                     (!item.enabled).then(|| "read-only".to_string())
                 };
                 items.push(Choice {
-                    title: if calendar_app { item.title } else { item.label },
+                    title: item.label,
                     enabled,
                     hint,
                     ..Choice::default()
@@ -3137,21 +3144,22 @@ impl SettingsScreen {
         (items, choices, notes)
     }
 
-    /// Whether the wizard lists this group: the start step's answer limits
-    /// it to Calendar.app or to the CalDAV accounts.
-    fn wizard_shows(&self, group: &str) -> bool {
-        let calendar_app = group == CALENDAR_APP;
+    /// Whether the wizard lists a group with this tag: the start step's
+    /// answer limits it to Calendar.app or to the configured accounts.
+    fn wizard_shows(&self, tag: Option<&str>) -> bool {
+        let calendar_app = tag == Some(CALENDAR_APP);
         match self.wizard.as_ref().and_then(|w| w.start) {
-            _ if group == FEEDS => true,
+            // Feeds
+            _ if tag.is_none() => true,
             Some(0) => calendar_app,
             Some(_) => !calendar_app,
             None => true,
         }
     }
 
-    /// How a calendar of the wizard is called: its title and where it is.
-    /// A calendar's own name, without its account.
-    fn calendar_name(&self, calendar: &CalendarConfig) -> String {
+    /// The calendar's own name without its account, for the copies'
+    /// titles ("Busy (Personal)").
+    fn calendar_own_name(&self, calendar: &CalendarConfig) -> String {
         for (g, group) in self
             .picker
             .groups(Role::Source, None)
@@ -3167,24 +3175,6 @@ impl SettingsScreen {
         self.calendar_label(calendar)
     }
 
-    /// The calendar's own name without its account, for the copies'
-    /// titles ("Busy (Personal)").
-    fn calendar_own_name(&self, calendar: &CalendarConfig) -> String {
-        for (g, group) in self
-            .picker
-            .groups(Role::Source, None)
-            .into_iter()
-            .enumerate()
-        {
-            for (i, item) in group.items.iter().enumerate() {
-                if self.picker.choose(g, i).calendar == *calendar {
-                    return item.title.clone();
-                }
-            }
-        }
-        self.calendar_name(calendar)
-    }
-
     fn calendar_label(&self, calendar: &CalendarConfig) -> String {
         for (g, group) in self
             .picker
@@ -3194,11 +3184,7 @@ impl SettingsScreen {
         {
             for (i, item) in group.items.iter().enumerate() {
                 if self.picker.choose(g, i).calendar == *calendar {
-                    return if group.title == CALENDAR_APP {
-                        item.label.clone()
-                    } else {
-                        format!("{} ({})", item.label, group.title)
-                    };
+                    return format!("{} ({})", item.label, group.title);
                 }
             }
         }
@@ -5028,10 +5014,7 @@ interval = "5m"
             None,
         );
         let titles = popup_titles(&s.current_view(), FieldId::Source);
-        let i = titles
-            .iter()
-            .position(|t| t == "Home (iCloud)")
-            .expect("listed");
+        let i = titles.iter().position(|t| t == "Home").expect("listed");
         s.input(SettingsInput::Chose(
             FieldId::Source,
             i,
@@ -5040,7 +5023,7 @@ interval = "5m"
         // "Busy (Home)", not "Busy (Home (iCloud))"
         let source = s.settings.sync_form_ref().unwrap().source().to_string();
         let calendar = s.settings.calendar(&source).unwrap().clone();
-        assert_eq!(s.calendar_name(&calendar), "Home (iCloud)");
+        assert_eq!(s.calendar_label(&calendar), "Home (iCloud)");
         assert_eq!(s.calendar_own_name(&calendar), "Home");
         // Calendar.app reads a range by default, without the series note
         assert_eq!(events(&s), Some(1));
@@ -5096,6 +5079,8 @@ interval = "5m"
         assert_eq!(
             popup_titles(&view, FieldId::Source),
             [
+                "Calendar.app",
+                "Loading…",
                 "spare",
                 "Loading…",
                 "work",
@@ -5103,13 +5088,28 @@ interval = "5m"
                 "a",
                 "b",
                 "c",
-                "Calendar.app",
-                "Loading…",
                 "Add Account…",
                 "Add Calendar Feed…"
             ]
         );
         assert!(!popup_titles(&view, FieldId::Target).contains(&ADD_FEED.to_string()));
+        let Control::Popup { items, .. } = find(&view, &FieldId::Source) else {
+            unreachable!()
+        };
+        let tags: Vec<(&str, Option<&str>)> = items
+            .iter()
+            .filter(|i| i.header)
+            .map(|i| (i.title.as_str(), i.tag.as_deref()))
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                // While loading, without saying it twice
+                ("Calendar.app", None),
+                ("spare", Some("CalDAV")),
+                ("work", Some("CalDAV"))
+            ]
+        );
         let replies = s.update(
             &Update::AccountCalendars {
                 account: "work".into(),
@@ -5119,7 +5119,7 @@ interval = "5m"
         );
         assert!(shown(&replies));
         let titles = popup_titles(&s.current_view(), FieldId::Source);
-        assert_eq!(titles[2..7], ["work", "offline", "a", "b", "c"]);
+        assert_eq!(titles[4..9], ["work", "offline", "a", "b", "c"]);
         s.update(
             &Update::AccountCalendars {
                 account: "work".into(),
@@ -6691,6 +6691,8 @@ url = "https://x/b/"
         let view = s.current_view();
         let items = wizard_items(&view);
         assert!(items[0].header && items[0].title == "work");
+        // Where the account is: here or in Calendar.app
+        assert_eq!(items[0].tag.as_deref(), Some("CalDAV"));
         // A header is not a calendar
         s.input(SettingsInput::Selected(FieldId::WizardList, 0));
         assert!(!button(&s.current_view(), FieldId::WizardNext));

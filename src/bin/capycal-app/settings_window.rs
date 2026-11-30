@@ -1643,7 +1643,16 @@ impl SettingsWindow {
                 let mut first: Option<gtk::CheckButton> = None;
                 for (i, item) in items.iter().enumerate() {
                     if item.header {
-                        list.append(&section_title(&item.title));
+                        match &item.tag {
+                            // Where the account is, in a pill after its name
+                            Some(tag) => {
+                                let line = gtk::Box::new(gtk::Orientation::Horizontal, GAP_M);
+                                line.append(&section_title(&item.title));
+                                line.append(&tag_label(tag));
+                                list.append(&line);
+                            }
+                            None => list.append(&section_title(&item.title)),
+                        }
                         rows = None;
                         toggles.push(None);
                         continue;
@@ -2153,25 +2162,40 @@ fn combo_items(row: &adw::ComboRow, items: &[PopupItem]) {
         })
         .collect();
     let headers: Vec<bool> = items.iter().map(|i| i.header).collect();
+    let tags: Vec<Option<String>> = items.iter().map(|i| i.tag.clone()).collect();
     let grouped = headers.contains(&true);
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
         if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-            item.set_child(Some(&gtk::Label::builder().xalign(0.0).build()));
+            // The title, and where a group's account is
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, GAP_M);
+            line.append(&gtk::Label::builder().xalign(0.0).build());
+            line.append(&tag_label(""));
+            item.set_child(Some(&line));
         }
     });
     factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        let (Some(label), Some(text)) = (
-            item.child().and_downcast::<gtk::Label>(),
+        let (Some(line), Some(text)) = (
+            item.child().and_downcast::<gtk::Box>(),
             item.item().and_downcast::<gtk::StringObject>(),
         ) else {
             return;
         };
+        let (Some(label), Some(tag)) = (
+            line.first_child().and_downcast::<gtk::Label>(),
+            line.last_child().and_downcast::<gtk::Label>(),
+        ) else {
+            return;
+        };
         label.set_label(&text.string());
-        let header = headers.get(item.position() as usize) == Some(&true);
+        let position = item.position() as usize;
+        let shown = tags.get(position).cloned().flatten();
+        tag.set_label(shown.as_deref().unwrap_or_default());
+        tag.set_visible(shown.is_some());
+        let header = headers.get(position) == Some(&true);
         label.set_margin_start(if grouped && !header { GAP_L } else { 0 });
         for class in ["caption-heading", "dim-label"] {
             if header {
@@ -2210,6 +2234,15 @@ fn toggle_group(
 }
 
 /// The title of a group or step above its list.
+/// A small pill in secondary text: where an account is.
+fn tag_label(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .css_classes(["caption", "capycal-tag", "dim-label"])
+        .valign(gtk::Align::Center)
+        .build()
+}
+
 fn section_title(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)

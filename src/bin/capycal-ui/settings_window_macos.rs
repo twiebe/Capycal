@@ -12,12 +12,12 @@ use objc2_app_kit::{
     NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor, NSComboBox, NSComboBoxDelegate,
     NSControl, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate,
     NSCursor, NSEvent, NSFont, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
-    NSLayoutConstraint, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopUpButton,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSScrollView, NSSecureTextField,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSStackViewGravity, NSSwitch,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTitlePosition, NSTrackingArea,
-    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSLayoutConstraint, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSMenuItemBadge,
+    NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSScrollView,
+    NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSStackView,
+    NSStackViewGravity, NSSwitch, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSData, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
@@ -2590,7 +2590,24 @@ impl SettingsWindow {
                         let label = self.label(&item.title);
                         label.setFont(Some(&NSFont::boldSystemFontOfSize(11.0)));
                         label.setTextColor(Some(&NSColor::secondaryLabelColor()));
-                        self.add(&label);
+                        match &item.tag {
+                            // Where the account is, in a pill after its name
+                            Some(tag) => {
+                                let line = NSStackView::new(self.mtm);
+                                line.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+                                line.setAlignment(NSLayoutAttribute::CenterY);
+                                line.setSpacing(GAP_M);
+                                label.setContentHuggingPriority_forOrientation(
+                                    750.0,
+                                    NSLayoutConstraintOrientation::Horizontal,
+                                );
+                                line.addArrangedSubview(&label);
+                                line.addArrangedSubview(&tag_pill(self.mtm, tag));
+                                line.addArrangedSubview(&NSView::new(self.mtm));
+                                self.add(&line);
+                            }
+                            None => self.add(&label),
+                        }
                         drawn.push(None);
                         continue;
                     }
@@ -2777,15 +2794,7 @@ impl SettingsWindow {
                 .setActive(true);
         }
         if let Some(hint) = &item.hint {
-            let hint = NSTextField::labelWithString(&NSString::from_str(hint), mtm);
-            hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-            // A pill, like the Advanced settings one
-            let (pill, background) = backed(mtm, &hint, GAP_M, 2.0);
-            background.setCornerRadius(8.0);
-            background.setBorderWidth(0.0);
-            background.setFillColor(&NSColor::quaternarySystemFillColor());
-            row.addArrangedSubview(&pill);
+            row.addArrangedSubview(&tag_pill(mtm, hint));
         }
 
         let (dx, dy) = match style {
@@ -2840,6 +2849,18 @@ impl SettingsWindow {
             entry.setEnabled(item.enabled);
             if !item.header {
                 entry.setIndentationLevel(1);
+            }
+            if let Some(tag) = &item.tag {
+                // Badges came with macOS 14, before it the tag after the title
+                if entry.respondsToSelector(sel!(setBadge:)) {
+                    let badge = NSMenuItemBadge::initWithString(
+                        NSMenuItemBadge::alloc(),
+                        &NSString::from_str(tag),
+                    );
+                    entry.setBadge(Some(&badge));
+                } else {
+                    entry.setTitle(&NSString::from_str(&format!("{} ({tag})", item.title)));
+                }
             }
             if let Some(hint) = &item.hint {
                 let hint = NSString::from_str(hint);
@@ -3179,6 +3200,18 @@ fn show_drag(
             NSColor::clearColor()
         });
     }
+}
+
+/// A small pill in secondary text, like the Advanced settings one.
+fn tag_pill(mtm: MainThreadMarker, text: &str) -> Retained<NSView> {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    let (pill, background) = backed(mtm, &label, GAP_M, 2.0);
+    background.setCornerRadius(8.0);
+    background.setBorderWidth(0.0);
+    background.setFillColor(&NSColor::quaternarySystemFillColor());
+    pill
 }
 
 fn backed(

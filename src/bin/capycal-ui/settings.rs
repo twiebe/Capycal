@@ -108,7 +108,7 @@ impl Settings {
             .iter()
             .map(|(n, a)| (n.clone(), a.clone()))
             .collect();
-        accounts.sort_by(|a, b| a.0.cmp(&b.0));
+        accounts.sort_by_key(|(n, _)| n.to_lowercase());
         self.accounts = accounts;
         self.calendars = config.calendars.clone();
         self.texts.clear();
@@ -570,7 +570,7 @@ impl Settings {
             .filter(|(_, c)| c.account.as_deref() == Some(name.as_str()))
             .map(|(k, _)| k)
             .collect();
-        calendars.sort();
+        calendars.sort_by_key(|k| k.to_lowercase());
         let users: Vec<&str> = self
             .syncs
             .iter()
