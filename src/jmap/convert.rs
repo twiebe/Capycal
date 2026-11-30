@@ -718,11 +718,15 @@ pub fn from_ical(ical: &str) -> Result<Map<String, Value>> {
         .and_then(Value::as_str)
         .map(str::to_string);
     let date = event.contains_key("showWithoutTime");
+    let start_time = start_of(&event).map(|s| s.local.time());
     let key = |prop: &Prop, value: &str| {
         let moment = prop.moment_of(value)?;
-        // An all-day series names its occurrences by day
+        // An all-day series names its occurrences by day; a day of a timed
+        // one (EXDATE;VALUE=DATE, not strictly valid) means its start that day
         let local = if date {
             moment.local.date().and_hms_opt(0, 0, 0)?
+        } else if moment.date {
+            moment.local.date().and_time(start_time?)
         } else {
             moment.in_zone(zone.as_deref())
         };
@@ -753,9 +757,9 @@ pub fn from_ical(ical: &str) -> Result<Map<String, Value>> {
         };
         let full = event_props(block)?;
         let mut patch = Map::new();
-        // Neither may be set per occurrence
+        // None may be set per occurrence (RFC 8984 4.3.5)
         let per_occurrence =
-            |n: &&&str| !["recurrenceRule", "organizerCalendarAddress"].contains(n);
+            |n: &&&str| !["recurrenceRule", "organizerCalendarAddress", "privacy"].contains(n);
         for name in MANAGED.iter().filter(per_occurrence) {
             let (new, old) = (full.get(*name), event.get(*name));
             if new != old {
@@ -1463,6 +1467,28 @@ mod tests {
         assert!(patch.get("start").is_none(), "{patch}");
         // Servers refuse an organizer per occurrence
         assert!(patch.get("organizerCalendarAddress").is_none(), "{patch}");
+    }
+
+    #[test]
+    fn test_privacy_is_not_set_per_occurrence() {
+        let ical = "BEGIN:VEVENT\nUID:u\nDTSTART:20261110T090000Z\nRRULE:FREQ=DAILY;COUNT=3\n\
+                    CLASS:PRIVATE\nEND:VEVENT\nBEGIN:VEVENT\nUID:u\n\
+                    RECURRENCE-ID:20261111T090000Z\nDTSTART:20261111T100000Z\nEND:VEVENT\n";
+        let event = Value::Object(from_ical(ical).unwrap());
+        let patch = &event["recurrenceOverrides"]["2026-11-11T09:00:00"];
+        assert_eq!(patch["start"], "2026-11-11T10:00:00");
+        assert!(patch.get("privacy").is_none(), "{patch}");
+    }
+
+    #[test]
+    fn test_a_day_excluded_from_a_timed_series_means_its_start_that_day() {
+        let ical = "BEGIN:VEVENT\nUID:u\nDTSTART;TZID=Europe/Berlin:20261110T090000\n\
+                    RRULE:FREQ=DAILY;COUNT=3\nEXDATE;VALUE=DATE:20261111\nEND:VEVENT\n";
+        let event = Value::Object(from_ical(ical).unwrap());
+        assert_eq!(
+            event["recurrenceOverrides"],
+            json!({ "2026-11-11T09:00:00": { "excluded": true } })
+        );
     }
 
     #[test]
