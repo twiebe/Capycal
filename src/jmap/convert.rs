@@ -564,6 +564,7 @@ fn participants_to_ical(event: &Map<String, Value>, lines: &mut Vec<String>) {
         };
         let status = person["participationStatus"]
             .as_str()
+            .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
             .map(|s| format!(";PARTSTAT={}", s.to_uppercase()))
             .unwrap_or_default();
         lines.push(format!("ATTENDEE{cn};ROLE={role}{status}:{address}"));
@@ -953,6 +954,9 @@ fn vevent_lines(event: &Map<String, Value>, uid: &str, head: Vec<String>) -> Res
     for alert in values("alerts").into_iter().flat_map(|m| m.values()) {
         alert_to_ical(alert, &mut lines);
     }
+    // Texts are escaped; a line break in any other value from the server
+    // would start a property of its own
+    lines.retain(|l| !l.contains(['\r', '\n']));
     lines.push("END:VEVENT".to_string());
     Ok(lines)
 }
@@ -1467,6 +1471,27 @@ mod tests {
         assert!(patch.get("start").is_none(), "{patch}");
         // Servers refuse an organizer per occurrence
         assert!(patch.get("organizerCalendarAddress").is_none(), "{patch}");
+    }
+
+    #[test]
+    fn test_server_values_cannot_add_properties() {
+        let event = json!({
+            "uid": "u", "start": "2026-11-10T09:00:00", "title": "A\r\nB",
+            "color": "red\r\nX-CAPYCAL-SOURCE:x/y",
+            "participants": {"p": {
+                "calendarAddress": "mailto:p@x.test", "roles": {"attendee": true},
+                "participationStatus": "accepted;ROLE=CHAIR"
+            }}
+        });
+        let ical = to_ical(&event).unwrap();
+        assert!(!ical.contains("X-CAPYCAL-SOURCE"), "{ical}");
+        assert!(!ical.contains("COLOR"), "{ical}");
+        assert!(!ical.contains("CHAIR"), "{ical}");
+        assert!(ical.contains("SUMMARY:A\\nB\r\n"), "{ical}");
+        assert!(
+            ical.contains("ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:p@x.test"),
+            "{ical}"
+        );
     }
 
     #[test]
