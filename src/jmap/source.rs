@@ -48,7 +48,7 @@ impl JmapSource {
         // Before the events: a change while reading shows up next time
         let token = self.client.state().await?;
         let calendar = self.client.resolve_calendar().await?;
-        let events = self.client.all_events().await?;
+        let events = self.client.all_events_in(&calendar).await?;
         let mut diff = EtagDiff::new(state.uid_mapping.source_etags());
         let changed = events
             .iter()
@@ -69,7 +69,8 @@ fn owned_token(calendar: &str, state: &str) -> String {
 }
 
 /// The calendar and the JMAP state of a token; a token of an older version
-/// names no calendar.
+/// names no calendar. An old state holding a space (states are opaque) reads
+/// the whole calendar once.
 fn split_token(token: &str) -> (Option<&str>, &str) {
     match token.split_once(' ') {
         Some((calendar, state)) => (Some(calendar), state),

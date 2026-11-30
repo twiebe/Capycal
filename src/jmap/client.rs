@@ -256,9 +256,13 @@ impl JmapClient {
         text_of(&answer, "state")
     }
 
-    /// The ids of every event in this calendar.
+    /// The ids of every event in this calendar, looked up again.
     pub async fn event_ids(&self) -> Result<Vec<String>> {
-        let calendar = self.resolve_calendar().await?;
+        self.event_ids_in(&self.resolve_calendar().await?).await
+    }
+
+    /// The ids of every event in the calendar with this id.
+    async fn event_ids_in(&self, calendar: &str) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         loop {
             let answer = self
@@ -292,9 +296,14 @@ impl JmapClient {
         Ok(events)
     }
 
-    /// Every event in this calendar.
+    /// Every event in this calendar, looked up again.
     pub async fn all_events(&self) -> Result<Vec<Value>> {
-        self.events(&self.event_ids().await?).await
+        self.all_events_in(&self.resolve_calendar().await?).await
+    }
+
+    /// Every event in the calendar with this id.
+    pub async fn all_events_in(&self, calendar: &str) -> Result<Vec<Value>> {
+        self.events(&self.event_ids_in(calendar).await?).await
     }
 
     /// What changed since `state`, in any calendar of the account.
