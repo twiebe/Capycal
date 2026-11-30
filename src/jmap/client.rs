@@ -161,14 +161,18 @@ impl JmapClient {
     }
 
     /// Run one method on the account and return its answer.
-    async fn call(&self, method: &str, mut args: Value) -> Result<Value> {
+    async fn call(&self, method: &str, args: Value) -> Result<Value> {
+        self.call_with(method, args, self.retry).await
+    }
+
+    async fn call_with(&self, method: &str, mut args: Value, retry: RetryPolicy) -> Result<Value> {
         let session = self.session().await?;
         args["accountId"] = json!(session.account_id);
         let body = json!({
             "using": [CORE, CALENDARS],
             "methodCalls": [[method, args, "0"]],
         });
-        let response = CalDavClient::send_with_retry_with_auth(&self.auth, self.retry, || {
+        let response = CalDavClient::send_with_retry_with_auth(&self.auth, retry, || {
             self.http.post(&session.api_url).json(&body)
         })
         .await?;
@@ -356,8 +360,14 @@ impl JmapClient {
         mut event: Map<String, Value>,
     ) -> Result<(String, String)> {
         event.insert("calendarIds".to_string(), json!({ calendar: true }));
+        // A create the server got but did not answer would come twice: a
+        // failed put finds it by its UID next cycle instead
         let answer = self
-            .call("CalendarEvent/set", json!({ "create": { "e": event } }))
+            .call_with(
+                "CalendarEvent/set",
+                json!({ "create": { "e": event } }),
+                self.retry.unsent_only(),
+            )
             .await?;
         if let Some(created) = answer["created"].get("e") {
             return Ok((text_of(created, "id")?, stamp(created)));
@@ -802,5 +812,20 @@ mod tests {
             matches!(&err, Error::JmapCalendarNotFound(name) if name == "Work"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_create_is_not_sent_again_after_a_server_error() {
+        let server = MockServer::start().await;
+        mount_session(&server).await;
+        mount_calendars(&server).await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"create\""))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = client(&server, "c1").create(Map::new()).await.unwrap_err();
+        assert!(err.to_string().contains("503"), "{err}");
     }
 }

@@ -21,6 +21,9 @@ pub struct CalDavClient {
 pub(crate) struct RetryPolicy {
     max_retries: u32,
     base_delay: Duration,
+    /// Retry only requests the server did not act on: refused before
+    /// sending, or rejected as too many. For writes that are not idempotent.
+    unsent_only: bool,
 }
 
 impl Default for RetryPolicy {
@@ -28,11 +31,19 @@ impl Default for RetryPolicy {
         Self {
             max_retries: 5,
             base_delay: Duration::from_secs(1),
+            unsent_only: false,
         }
     }
 }
 
 impl RetryPolicy {
+    pub(crate) fn unsent_only(self) -> Self {
+        Self {
+            unsent_only: true,
+            ..self
+        }
+    }
+
     /// Exponential backoff: base, 2x, 4x, 8x, then capped at 16x.
     fn backoff(&self, attempt: u32) -> Duration {
         self.base_delay * (1u32 << attempt.min(4))
@@ -151,8 +162,11 @@ impl CalDavClient {
             match resp {
                 Ok(response) => {
                     let status = response.status().as_u16();
-                    let retryable = matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
-                        || is_out_of_requests(&response);
+                    let retryable = if retry.unsent_only {
+                        status == 429
+                    } else {
+                        matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+                    } || is_out_of_requests(&response);
 
                     if !retryable || attempt >= retry.max_retries {
                         return Ok(response);
@@ -177,7 +191,7 @@ impl CalDavClient {
                     tokio::time::sleep(backoff).await;
                     attempt += 1;
                 }
-                Err(e) if e.is_timeout() || e.is_connect() => {
+                Err(e) if e.is_connect() || (e.is_timeout() && !retry.unsent_only) => {
                     if attempt >= retry.max_retries {
                         return Err(e.into());
                     }
@@ -1383,6 +1397,7 @@ END:VCALENDAR</c:calendar-data>
     const FAST_RETRY: RetryPolicy = RetryPolicy {
         max_retries: 5,
         base_delay: Duration::from_millis(1),
+        unsent_only: false,
     };
 
     /// Client with millisecond backoff and an optional short request timeout.
