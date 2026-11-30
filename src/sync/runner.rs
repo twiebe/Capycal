@@ -324,8 +324,10 @@ impl<Src: EventSource, Snk: EventSink + Clone + 'static, St: StateStore> SyncRun
             .collect();
         let lost = removed
             .iter()
-            .filter(|h| synced.contains(h.as_str()))
-            .count();
+            .map(String::as_str)
+            .filter(|h| synced.contains(h))
+            .collect::<HashSet<_>>()
+            .len();
         let added = changed
             .iter()
             .filter(|e| !synced.contains(e.href.as_str()))
@@ -1690,6 +1692,19 @@ mod tests {
         assert_eq!(r.sync_once().await.unwrap(), stats(0, 0, 6, 0));
         assert_eq!(r.state.uid_mapping.len(), 0);
         assert!(!r.state.full_sync_pending);
+    }
+
+    #[tokio::test]
+    async fn test_a_removal_reported_twice_counts_once() {
+        let store = Arc::new(MemStore::default());
+        let sink = FakeSink::default();
+        let twice = vec!["/work/e1.ics".to_string(), "/work/e1.ics".to_string()];
+        let batches = vec![Ok((vec![event("e1", "v1")], vec![])), Ok((vec![], twice))];
+        let mut r = runner(vec![], &store, batches, &sink);
+
+        r.sync_once().await.unwrap();
+        assert_eq!(r.sync_once().await.unwrap(), stats(0, 0, 1, 0));
+        assert!(r.state.uid_mapping.get("e1").is_none());
     }
 
     #[tokio::test]

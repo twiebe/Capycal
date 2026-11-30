@@ -292,11 +292,15 @@ impl JmapClient {
             changes.destroyed.extend(strings(&answer["destroyed"]));
             changes.state = text_of(&answer, "newState")?;
             if answer["hasMoreChanges"].as_bool() != Some(true) {
-                // A record created and updated since the state may be in both
-                changes.changed.sort();
-                changes.changed.dedup();
+                // A record created and updated since the state may be in both,
+                // one updated and then destroyed counts as destroyed only
                 changes.destroyed.sort();
                 changes.destroyed.dedup();
+                changes.changed.sort();
+                changes.changed.dedup();
+                changes
+                    .changed
+                    .retain(|id| changes.destroyed.binary_search(id).is_err());
                 return Ok(changes);
             }
         }
@@ -645,7 +649,7 @@ mod tests {
             .and(body_string_contains("\"sinceState\":\"s2\""))
             .respond_with(answer(
                 "CalendarEvent/changes",
-                json!({ "created": [], "updated": ["b"], "destroyed": [], "newState": "s3", "hasMoreChanges": false }),
+                json!({ "created": [], "updated": ["b", "d"], "destroyed": ["d"], "newState": "s3", "hasMoreChanges": false }),
             ))
             .mount(&server)
             .await;

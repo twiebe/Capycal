@@ -348,7 +348,7 @@ fn rrule_to_json(value: &str, start: &Moment) -> Value {
             "BYDAY" => (
                 "byDay",
                 val.split(',')
-                    .filter(|d| d.len() >= 2)
+                    .filter(|d| d.len() >= 2 && d.is_ascii())
                     .map(|d| {
                         let (nth, day) = d.split_at(d.len() - 2);
                         let mut entry = json!({ "day": day.to_lowercase() });
@@ -1310,6 +1310,14 @@ mod tests {
             ),
             "{back}"
         );
+    }
+
+    #[test]
+    fn test_rule_with_a_day_that_is_no_ascii_is_skipped() {
+        let ical = "BEGIN:VEVENT\nUID:u\nDTSTART:20261110T090000Z\n\
+                    RRULE:FREQ=WEEKLY;BYDAY=\u{e9}a,TU\nEND:VEVENT\n";
+        let event = Value::Object(from_ical(ical).unwrap());
+        assert_eq!(event["recurrenceRule"]["byDay"], json!([{"day": "tu"}]));
     }
 
     #[test]
