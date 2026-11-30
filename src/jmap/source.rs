@@ -47,6 +47,7 @@ impl JmapSource {
     async fn fetch_all(&self, state: &mut SyncState) -> Result<(Vec<SourceEvent>, Vec<String>)> {
         // Before the events: a change while reading shows up next time
         let token = self.client.state().await?;
+        let calendar = self.client.resolve_calendar().await?;
         let events = self.client.all_events().await?;
         let mut diff = EtagDiff::new(state.uid_mapping.source_etags());
         let changed = events
@@ -55,8 +56,24 @@ impl JmapSource {
             .filter(|e| diff.observe(&e.href, &e.etag))
             .collect();
         let removed = diff.removed();
-        state.sync_token = Some(token);
+        state.sync_token = Some(owned_token(&calendar, &token));
         Ok((changed, removed))
+    }
+}
+
+/// The token names the calendar it was read from, so a name that points to
+/// another calendar later is noticed also after a restart or a cycle whose
+/// state was dropped. Ids hold no space (RFC 8620 1.2).
+fn owned_token(calendar: &str, state: &str) -> String {
+    format!("{calendar} {state}")
+}
+
+/// The calendar and the JMAP state of a token; a token of an older version
+/// names no calendar.
+fn split_token(token: &str) -> (Option<&str>, &str) {
+    match token.split_once(' ') {
+        Some((calendar, state)) => (Some(calendar), state),
+        None => (None, token),
     }
 }
 
@@ -68,7 +85,15 @@ impl EventSource for JmapSource {
         let Some(token) = state.sync_token.clone() else {
             return self.fetch_all(state).await;
         };
-        let changes = match self.client.changes(&token).await {
+        let (owner, token) = split_token(&token);
+        let calendar = self.client.resolve_calendar().await?;
+        if owner.is_some_and(|id| id != calendar) {
+            // Another calendar carries the name now: its events are no changes
+            warn!("JMAP calendar replaced, reading the whole calendar");
+            state.sync_token = None;
+            return self.fetch_all(state).await;
+        }
+        let changes = match self.client.changes(token).await {
             Ok(changes) => changes,
             Err(Error::SyncTokenExpired) => {
                 warn!("JMAP state expired, reading the whole calendar");
@@ -77,18 +102,6 @@ impl EventSource for JmapSource {
             }
             Err(e) => return Err(e),
         };
-        if changes.changed.is_empty() && changes.destroyed.is_empty() {
-            state.sync_token = Some(changes.state);
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let before = self.client.known_calendar();
-        let calendar = self.client.resolve_calendar().await?;
-        if before.is_some_and(|id| id != calendar) {
-            // Another calendar carries the name now: its events are no changes
-            warn!("JMAP calendar replaced, reading the whole calendar");
-            state.sync_token = None;
-            return self.fetch_all(state).await;
-        }
         let events = self.client.events(&changes.changed).await?;
         let mut removed = changes.destroyed;
         let mut changed = Vec::new();
@@ -105,7 +118,7 @@ impl EventSource for JmapSource {
             }
         }
         // Advance only after everything was read, so a failure is retried
-        state.sync_token = Some(changes.state);
+        state.sync_token = Some(owned_token(&calendar, &changes.state));
         Ok((changed, removed))
     }
 }
@@ -326,7 +339,7 @@ mod tests {
             .fetch_changes(&mut state)
             .await
             .unwrap();
-        assert_eq!(state.sync_token.as_deref(), Some("s1"));
+        assert_eq!(state.sync_token.as_deref(), Some("cal s1"));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].href, "a");
         assert_eq!(events[0].uid, "uid-a");
@@ -368,7 +381,7 @@ mod tests {
             .fetch_changes(&mut state)
             .await
             .unwrap();
-        assert_eq!(state.sync_token.as_deref(), Some("s2"));
+        assert_eq!(state.sync_token.as_deref(), Some("cal s2"));
         // Created and updated since s1: one event, not two puts
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].href, "new");
@@ -408,28 +421,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_no_changes_need_no_calendar_lookup() {
+    async fn test_a_token_of_another_calendar_reads_the_whole_calendar() {
         let server = server().await;
         post("CalendarEvent/changes")
             .respond_with(changes_with(&[]))
-            .mount(&server)
-            .await;
-        post("Calendar/get")
-            .respond_with(answer("Calendar/get", json!({ "list": [] })))
-            .with_priority(1)
             .expect(0)
             .mount(&server)
             .await;
+        post("\"ids\":[]")
+            .respond_with(answer(
+                "CalendarEvent/get",
+                json!({ "list": [], "state": "s3" }),
+            ))
+            .mount(&server)
+            .await;
+        post("CalendarEvent/query")
+            .respond_with(answer("CalendarEvent/query", json!({ "ids": [] })))
+            .mount(&server)
+            .await;
+        // The name pointed to "old" when the token was read
         let mut state = SyncState {
-            sync_token: Some("s1".to_string()),
+            sync_token: Some("old s1".to_string()),
             ..Default::default()
         };
-        let (events, removed) = JmapSource::new(client(&server))
-            .fetch_changes(&mut state)
-            .await
-            .unwrap();
-        assert!(events.is_empty() && removed.is_empty());
-        assert_eq!(state.sync_token.as_deref(), Some("s2"));
+        known(&mut state, "x", "x-href", "e1");
+        let source = JmapSource::new(client(&server));
+        // A dropped cycle repeats from the same state and notices it again
+        for _ in 0..2 {
+            let mut again = state.clone();
+            let (events, removed) = source.fetch_changes(&mut again).await.unwrap();
+            assert!(events.is_empty());
+            assert_eq!(removed, ["x-href"]);
+            assert_eq!(again.sync_token.as_deref(), Some("cal s3"));
+        }
     }
 
     #[tokio::test]
@@ -498,7 +522,7 @@ mod tests {
             .fetch_changes(&mut state)
             .await
             .unwrap();
-        assert_eq!(state.sync_token.as_deref(), Some("fresh"));
+        assert_eq!(state.sync_token.as_deref(), Some("cal fresh"));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].href, "b");
         assert_eq!(removed, ["gone"]);

@@ -216,11 +216,6 @@ impl JmapClient {
         self.resolve_calendar().await
     }
 
-    /// The calendar's id as last looked up, if it was.
-    pub fn known_calendar(&self) -> Option<String> {
-        self.calendar_id.lock().unwrap().clone()
-    }
-
     /// Look the calendar up again on the server.
     pub async fn resolve_calendar(&self) -> Result<String> {
         let list = self.calendars().await;

@@ -947,7 +947,8 @@ fn vevent_lines(event: &Map<String, Value>, uid: &str, head: Vec<String>) -> Res
         if let (Some(name), Some(value)) = (property[0].as_str(), property[3].as_str()) {
             let name = name.to_uppercase();
             // A name of its own could end the VEVENT early
-            if matches!(name.as_str(), "BEGIN" | "END")
+            if name.is_empty()
+                || matches!(name.as_str(), "BEGIN" | "END")
                 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             {
                 continue;
@@ -1501,11 +1502,14 @@ mod tests {
 
         let early_end = json!({
             "uid": "u", "start": "2026-11-10T09:00:00",
-            "iCalendar": {"properties": [["end", {}, "unknown", "VEVENT"], ["x-a;b", {}, "unknown", "c"]]}
+            "iCalendar": {"properties": [["end", {}, "unknown", "VEVENT"], ["x-a;b", {}, "unknown", "c"], ["", {}, "unknown", "d"]]}
         });
         let ical = to_ical(&early_end).unwrap();
         assert_eq!(ical.matches("END:VEVENT").count(), 1, "{ical}");
-        assert!(!ical.contains("X-A;B"), "{ical}");
+        assert!(
+            !ical.contains("X-A;B") && !ical.contains("\r\n:d"),
+            "{ical}"
+        );
     }
 
     #[test]
