@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use reqwest::{Client, StatusCode, Url};
 use serde_json::{Map, Value, json};
+use std::sync::Mutex;
 use tokio::sync::OnceCell;
 use tracing::debug;
 
@@ -33,8 +34,10 @@ pub struct Changes {
     pub state: String,
 }
 
-/// A JMAP calendar: `calendar` is its id or its name, read and resolved at the
-/// first use and kept, like the session.
+/// A JMAP calendar: `calendar` is its id or its name, resolved at the first
+/// use and again at every read of the whole calendar and after a failed
+/// write, so a calendar deleted or replaced on the server is noticed. The
+/// session is kept.
 #[derive(Clone)]
 pub struct JmapClient {
     http: Client,
@@ -42,7 +45,7 @@ pub struct JmapClient {
     auth: Arc<ResolvedAuth>,
     calendar: String,
     session: Arc<OnceCell<Session>>,
-    calendar_id: Arc<OnceCell<String>>,
+    calendar_id: Arc<Mutex<Option<String>>>,
     retry: RetryPolicy,
 }
 
@@ -60,7 +63,7 @@ impl JmapClient {
             auth: Arc::new(auth),
             calendar: calendar.to_string(),
             session: Arc::new(OnceCell::new()),
-            calendar_id: Arc::new(OnceCell::new()),
+            calendar_id: Arc::new(Mutex::new(None)),
             retry: RetryPolicy::default(),
         })
     }
@@ -202,29 +205,45 @@ impl JmapClient {
     }
 
     /// The id of this calendar, found by id, or by a name only one has.
-    pub async fn calendar_id(&self) -> Result<&str> {
-        self.calendar_id
-            .get_or_try_init(|| async {
-                let list = self.calendars().await?;
-                let id_of = |c: &Value| c["id"].as_str().map(str::to_string);
-                if let Some(id) = list.iter().filter_map(id_of).find(|i| *i == self.calendar) {
-                    return Ok(id);
-                }
-                let named: Vec<&Value> = list
-                    .iter()
-                    .filter(|c| c["name"].as_str() == Some(self.calendar.as_str()))
-                    .collect();
-                match named[..] {
-                    [one] => id_of(one).ok_or_else(|| Error::Jmap("calendar without id".into())),
-                    [] => Err(Error::JmapCalendarNotFound(self.calendar.clone())),
-                    _ => Err(Error::Jmap(format!(
-                        "several calendars are named '{}', use the id",
-                        self.calendar
-                    ))),
-                }
-            })
-            .await
-            .map(String::as_str)
+    pub async fn calendar_id(&self) -> Result<String> {
+        if let Some(id) = self.calendar_id.lock().unwrap().clone() {
+            return Ok(id);
+        }
+        self.resolve_calendar().await
+    }
+
+    /// Look the calendar up again on the server.
+    pub async fn resolve_calendar(&self) -> Result<String> {
+        let list = self.calendars().await;
+        let found = list.and_then(|list| self.find_calendar(&list));
+        *self.calendar_id.lock().unwrap() = found.as_ref().ok().cloned();
+        found
+    }
+
+    fn find_calendar(&self, list: &[Value]) -> Result<String> {
+        let id_of = |c: &Value| c["id"].as_str().map(str::to_string);
+        if let Some(id) = list.iter().filter_map(id_of).find(|i| *i == self.calendar) {
+            return Ok(id);
+        }
+        let named: Vec<&Value> = list
+            .iter()
+            .filter(|c| c["name"].as_str() == Some(self.calendar.as_str()))
+            .collect();
+        match named[..] {
+            [one] => id_of(one).ok_or_else(|| Error::Jmap("calendar without id".into())),
+            [] => Err(Error::JmapCalendarNotFound(self.calendar.clone())),
+            _ => Err(Error::Jmap(format!(
+                "several calendars are named '{}', use the id",
+                self.calendar
+            ))),
+        }
+    }
+
+    /// After a write to `tried` failed: the calendar's id now, if it changed.
+    /// A calendar that is gone is the error.
+    async fn moved(&self, tried: &str) -> Result<Option<String>> {
+        let now = self.resolve_calendar().await?;
+        Ok((now != tried).then_some(now))
     }
 
     /// The account's current state of events.
@@ -235,7 +254,7 @@ impl JmapClient {
 
     /// The ids of every event in this calendar.
     pub async fn event_ids(&self) -> Result<Vec<String>> {
-        let calendar = self.calendar_id().await?;
+        let calendar = self.resolve_calendar().await?;
         let mut ids = Vec::new();
         loop {
             let answer = self
@@ -320,8 +339,22 @@ impl JmapClient {
 
     /// Create an event in this calendar and return its id. Scheduling
     /// messages stay off, the JMAP default.
-    pub async fn create(&self, mut event: Map<String, Value>) -> Result<(String, String)> {
+    pub async fn create(&self, event: Map<String, Value>) -> Result<(String, String)> {
         let calendar = self.calendar_id().await?;
+        match self.create_in(&calendar, event.clone()).await {
+            Err(e @ Error::Jmap(_)) => match self.moved(&calendar).await? {
+                Some(now) => self.create_in(&now, event).await,
+                None => Err(e),
+            },
+            result => result,
+        }
+    }
+
+    async fn create_in(
+        &self,
+        calendar: &str,
+        mut event: Map<String, Value>,
+    ) -> Result<(String, String)> {
         event.insert("calendarIds".to_string(), json!({ calendar: true }));
         let answer = self
             .call("CalendarEvent/set", json!({ "create": { "e": event } }))
@@ -333,8 +366,23 @@ impl JmapClient {
     }
 
     /// Change an event and put it into this calendar, false if it is gone.
-    pub async fn update(&self, id: &str, mut patch: Map<String, Value>) -> Result<Option<String>> {
+    pub async fn update(&self, id: &str, patch: Map<String, Value>) -> Result<Option<String>> {
         let calendar = self.calendar_id().await?;
+        match self.update_in(&calendar, id, patch.clone()).await {
+            Err(e @ Error::Jmap(_)) => match self.moved(&calendar).await? {
+                Some(now) => self.update_in(&now, id, patch).await,
+                None => Err(e),
+            },
+            result => result,
+        }
+    }
+
+    async fn update_in(
+        &self,
+        calendar: &str,
+        id: &str,
+        mut patch: Map<String, Value>,
+    ) -> Result<Option<String>> {
         patch.insert("calendarIds".to_string(), json!({ calendar: true }));
         let answer = self
             .call("CalendarEvent/set", json!({ "update": { id: patch } }))
@@ -704,5 +752,55 @@ mod tests {
         assert_eq!(c.update("gone", Map::new()).await.unwrap(), None);
         c.destroy("gone").await.unwrap();
         assert!(c.destroy("held").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_a_replaced_or_deleted_calendar_is_found_again() {
+        let server = MockServer::start().await;
+        mount_session(&server).await;
+        let calendars = |list: Value| {
+            Mock::given(method("POST"))
+                .and(body_string_contains("Calendar/get"))
+                .respond_with(answer("Calendar/get", json!({ "list": list })))
+        };
+        calendars(json!([{ "id": "c1", "name": "Work" }]))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        calendars(json!([{ "id": "c9", "name": "Work" }]))
+            .up_to_n_times(1)
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        calendars(json!([])).with_priority(3).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"c1\":true"))
+            .respond_with(answer(
+                "CalendarEvent/set",
+                json!({ "notCreated": { "e": { "type": "invalidProperties" } } }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"c9\":true"))
+            .respond_with(answer(
+                "CalendarEvent/set",
+                json!({ "created": { "e": { "id": "new" } } }),
+            ))
+            .mount(&server)
+            .await;
+
+        // Replaced under the same name: the write goes into the new one
+        let c = client(&server, "Work");
+        assert_eq!(c.calendar_id().await.unwrap(), "c1");
+        assert_eq!(c.create(Map::new()).await.unwrap().0, "new");
+        assert_eq!(c.calendar_id().await.unwrap(), "c9");
+        // Deleted: reading the whole calendar says so
+        let err = c.event_ids().await.unwrap_err();
+        assert!(
+            matches!(&err, Error::JmapCalendarNotFound(name) if name == "Work"),
+            "{err}"
+        );
     }
 }

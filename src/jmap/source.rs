@@ -77,7 +77,7 @@ impl EventSource for JmapSource {
             }
             Err(e) => return Err(e),
         };
-        let calendar = self.client.calendar_id().await?;
+        let calendar = self.client.resolve_calendar().await?;
         let events = self.client.events(&changes.changed).await?;
         let mut removed = changes.destroyed;
         let mut changed = Vec::new();
@@ -86,7 +86,7 @@ impl EventSource for JmapSource {
         for id in &changes.changed {
             let here = events.iter().find(|e| e["id"].as_str() == Some(id));
             match here
-                .filter(|e| e["calendarIds"][calendar].as_bool() == Some(true))
+                .filter(|e| e["calendarIds"][calendar.as_str()].as_bool() == Some(true))
                 .and_then(Self::source_event)
             {
                 Some(event) => changed.push(event),
