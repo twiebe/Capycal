@@ -98,6 +98,13 @@ fn hint(error: &str) -> Option<&'static str> {
         Some("Check the username and password; some providers need an app-specific password.")
     } else if has(&["403", "forbidden"]) {
         Some("The account may not access this calendar; check the calendar URL and its sharing.")
+    } else if has(&["lists no calendars"]) {
+        Some("Calendar.app has not listed its calendars yet; Capycal tries again by itself.")
+    } else if has(&["not found in calendar.app"]) {
+        Some(
+            "The calendar is gone from Calendar.app, for example after its account was set \
+             up again. Choose another calendar for the sync in Settings.",
+        )
     } else if has(&["404", "not found"]) {
         Some("Check the calendar URL; Discover lists the calendars of an account.")
     } else if has(&["dns", "connect", "timed out", "timeout", "unreachable"]) {
@@ -114,7 +121,7 @@ fn sync_detail(status: &SyncStatus) -> String {
         Some(Err(e)) => {
             let hint = hint(e).map(|h| format!("\n\n{h}")).unwrap_or_default();
             format!(
-                "Sync '{}' failed. It is retried after its interval.{hint}\n\n{e}",
+                "Sync '{}' failed. Capycal tries again in a few minutes.{hint}\n\n{e}",
                 status.name
             )
         }
@@ -242,6 +249,16 @@ mod tests {
             hint("PROPFIND (list) failed with status 404 Not Found")
                 .unwrap()
                 .contains("Discover")
+        );
+        assert!(
+            hint("target calendar 'gone': calendar 'X' not found in Calendar.app")
+                .unwrap()
+                .contains("Choose another calendar")
+        );
+        assert!(
+            hint("calendar 'X' not found: Calendar.app lists no calendars (yet)")
+                .unwrap()
+                .contains("tries again by itself")
         );
         assert_eq!(hint("something else"), None);
     }

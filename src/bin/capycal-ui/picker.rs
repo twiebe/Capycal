@@ -365,6 +365,23 @@ impl CalendarPicker {
                     e.title.to_lowercase(),
                 )
             });
+            if let Listing::Loaded(found) = listing {
+                // Matched like EventKitClient::find_calendar does
+                let lists = |id: &str| {
+                    found.iter().any(|cal| {
+                        id == cal.identifier
+                            || id == cal.title
+                            || cal
+                                .source
+                                .as_ref()
+                                .is_some_and(|s| id == format!("{s}/{}", cal.title))
+                    })
+                };
+                entries.extend(self.known(
+                    |c| c.eventkit_calendar.as_deref().is_some_and(|id| !lists(id)),
+                    Some("Not found in Calendar.app"),
+                ));
+            }
             groups.push((CALENDAR_APP.to_string(), Self::status(listing), entries));
         }
         let mut feeds = self.known(|c| c.is_ics(), None);
@@ -459,6 +476,43 @@ mod tests {
         let choice = picker.choose(1, 0);
         assert_eq!(choice.key, "icloud_family");
         assert_eq!(choice.calendar.eventkit_calendar.as_deref(), Some("ID-1"));
+    }
+
+    #[test]
+    fn test_calendar_app_marks_a_configured_calendar_it_does_not_list() {
+        let mut cfg = config();
+        for (key, id) in [
+            ("gone", "OLD-ID"),
+            ("by_id", "ID-1"),
+            ("by_name", "Family"),
+            ("by_account", "iCloud/Family"),
+        ] {
+            cfg.calendars.insert(
+                key.into(),
+                toml::from_str(&format!("eventkit_calendar = \"{id}\"")).unwrap(),
+            );
+        }
+        let mut picker = CalendarPicker::new(&cfg, true);
+        picker.set_calendar_app_listing(Listing::Loaded(vec![CalendarInfo {
+            title: "Family".into(),
+            source: Some("iCloud".into()),
+            identifier: "ID-1".into(),
+            writable: true,
+        }]));
+        let groups = picker.groups(Role::Target, Some("gone"));
+        let items: Vec<(&str, Option<&str>)> = groups[1]
+            .items
+            .iter()
+            .map(|i| (i.label.as_str(), i.hint))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("Family (iCloud)", None),
+                ("gone", Some("Not found in Calendar.app"))
+            ]
+        );
+        assert!(groups[1].items[1].selected);
     }
 
     #[test]

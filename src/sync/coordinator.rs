@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use chrono::Utc;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -18,7 +19,7 @@ use crate::state::StateStore;
 use crate::state::store::FsStateStore;
 use crate::sync::factory::{AnySink, AnySource, build_sink, build_source};
 use crate::sync::maintenance;
-use crate::sync::runner::{RunnerSettings, SyncRunner, Wake};
+use crate::sync::runner::{RunnerSettings, SyncRunner, Wake, calendar_error, next_wait, stopped};
 use crate::sync::status::{StatusReporter, SyncStatus};
 
 /// Placeholder source URL for EventKit calendars, which have no URL.
@@ -89,23 +90,70 @@ fn build_runner(
         .get(&sync_config.target)
         .cloned()
         .unwrap_or_else(|| Arc::new(Semaphore::new(1)));
-    let source = build_source(config, sync_config)?;
-    let sink = build_sink(config, &sync_config.target)?;
+    let source = build_source(config, sync_config)
+        .map_err(|e| calendar_error("source", &sync_config.source, &source_cal.account, e))?;
+    let sink = build_sink(config, &sync_config.target)
+        .map_err(|e| calendar_error("target", &sync_config.target, &target_cal.account, e))?;
     SyncRunner::new(settings, source, sink, sink_sem, store)
 }
 
-/// Build one runner per configured sync, failing as a whole on the first error.
-fn build_runners(
-    config: &Config,
-    semaphores: &HashMap<String, Arc<Semaphore>>,
-) -> Result<Vec<Runner>> {
-    let store = Arc::new(FsStateStore::new(config.resolve_state_dir()?)?);
-    config
-        .syncs
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|sync_config| build_runner(config, sync_config, semaphores, store.clone()))
-        .collect()
+/// What a whole config needs before its syncs start: a valid config and the
+/// state directory. Everything else that fails stops only its own sync.
+fn prepare(config: &Config) -> Result<Arc<FsStateStore>> {
+    config.validate()?;
+    Ok(Arc::new(FsStateStore::new(config.resolve_state_dir()?)?))
+}
+
+/// Build the runner of a sync, retrying a failed build after the waits of a
+/// failed cycle (or a `Wake`) until it builds, or shutdown is signalled
+/// (`None`). So a calendar Calendar.app lists only a while after login, or
+/// a password command that works again, starts the sync without a reload.
+async fn build_until_ready(
+    config: Arc<Config>,
+    name: &str,
+    semaphores: HashMap<String, Arc<Semaphore>>,
+    store: Arc<FsStateStore>,
+    shutdown: &mut watch::Receiver<bool>,
+    wake: &Wake,
+    reporter: &dyn StatusReporter,
+) -> Option<Runner> {
+    let interval = (config.syncs.iter())
+        .find(|s| s.name == name)
+        .map_or(Duration::MAX, |s| s.interval);
+    let mut failures = 0;
+    loop {
+        let (config, semaphores, store) = (config.clone(), semaphores.clone(), store.clone());
+        let task_name = name.to_string();
+        // Blocking: EventKit may wait for its access prompt, a password command runs
+        let build = tokio::task::spawn_blocking(move || {
+            let sync_config = (config.syncs.iter())
+                .find(|s| s.name == task_name)
+                .ok_or_else(|| Error::Config(format!("sync '{task_name}' not found in config")))?;
+            build_runner(&config, sync_config, &semaphores, store)
+        });
+        let error = tokio::select! {
+            biased;
+            _ = stopped(shutdown) => return None,
+            built = build => match built {
+                Ok(Ok(runner)) => return Some(runner),
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => format!("internal error: {e}"),
+            },
+        };
+        failures += 1;
+        error!(sync = %name, error = %error, "cannot start the sync");
+        reporter.report(&SyncStatus {
+            last_run: Some(Utc::now()),
+            last_result: Some(Err(error)),
+            ..SyncStatus::new(name)
+        });
+        tokio::select! {
+            biased;
+            _ = stopped(shutdown) => return None,
+            _ = tokio::time::sleep(next_wait(failures, interval)) => {}
+            _ = wake.notified() => {}
+        }
+    }
 }
 
 impl Coordinator {
@@ -116,41 +164,36 @@ impl Coordinator {
     /// Start every enabled sync of `config` except the paused ones. Paused
     /// syncs no longer in the config are forgotten.
     pub fn start(&mut self, config: &Config) -> Result<()> {
-        let semaphores = build_semaphores(config);
-        let runners = build_runners(config, &semaphores)?;
-        let store = FsStateStore::new(config.resolve_state_dir()?)?;
+        let store = prepare(config)?;
         for sync in config.syncs.iter().filter(|s| !s.enabled) {
             // Only costs the full sync on enabling; not worth stopping the others
             if let Err(e) = mark_disabled(&store, &sync.name) {
                 warn!(sync = %sync.name, error = %e, "cannot mark the disabled sync");
             }
         }
-        self.semaphores = semaphores;
+        self.semaphores = build_semaphores(config);
         self.paused
-            .retain(|name| runners.iter().any(|r| &r.name == name));
+            .retain(|name| (config.syncs.iter()).any(|s| s.enabled && &s.name == name));
         self.status.send_modify(|all| all.clear());
-        let mut runners = runners.into_iter();
+        let shared = Arc::new(config.clone());
         for sync in &config.syncs {
             if !sync.enabled {
                 self.status.report(&disabled_status(&sync.name));
-                continue;
-            }
-            let runner = runners.next().expect("one runner per enabled sync");
-            if self.paused.contains(&runner.name) {
-                self.status.report(&paused_status(&runner.name));
+            } else if self.paused.contains(&sync.name) {
+                self.status.report(&paused_status(&sync.name));
             } else {
-                self.spawn(runner);
+                self.spawn(&shared, &store, &sync.name);
             }
         }
         Ok(())
     }
 
-    /// Build the new runners once before stopping the old ones, so an invalid
-    /// config leaves the running syncs untouched. The runners actually spawned
-    /// are built again after the old ones stopped: building loads the sync
-    /// state, which the old runners may still update in their last cycle.
+    /// Check the new config before stopping the old syncs, so an invalid one
+    /// leaves them running. The new runners are built in their tasks after
+    /// the old ones stopped: building loads the sync state, which the old
+    /// runners may still update in their last cycle.
     pub async fn reload(&mut self, config: &Config) -> Result<()> {
-        build_runners(config, &build_semaphores(config))?;
+        prepare(config)?;
         self.stop_all().await;
         self.start(config)
     }
@@ -184,9 +227,8 @@ impl Coordinator {
             return Ok(());
         }
         let store = Arc::new(FsStateStore::new(config.resolve_state_dir()?)?);
-        let runner = build_runner(config, sync_config, &self.semaphores, store)?;
         self.paused.remove(name);
-        self.spawn(runner);
+        self.spawn(&Arc::new(config.clone()), &store, name);
         Ok(())
     }
 
@@ -276,18 +318,31 @@ impl Coordinator {
         matched
     }
 
-    fn spawn(&mut self, mut runner: Runner) {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    fn spawn(&mut self, config: &Arc<Config>, store: &Arc<FsStateStore>, name: &str) {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let wake = Arc::new(Wake::default());
-        let name = runner.name.clone();
-
-        info!(sync = %name, source = %runner.source_name, target = %runner.sink_name, "sync started");
+        let name = name.to_string();
 
         self.status.report(&SyncStatus::new(&name));
         let reporter = self.status.clone();
         let task_wake = wake.clone();
         let task_name = name.clone();
+        let (config, store) = (config.clone(), store.clone());
+        let semaphores = self.semaphores.clone();
         let handle = tokio::spawn(async move {
+            let built = build_until_ready(
+                config,
+                &task_name,
+                semaphores,
+                store,
+                &mut shutdown_rx,
+                &task_wake,
+                &reporter,
+            );
+            let Some(mut runner) = built.await else {
+                return;
+            };
+            info!(sync = %task_name, source = %runner.source_name, target = %runner.sink_name, "sync started");
             let run = CatchUnwind(Box::pin(runner.run(shutdown_rx, &task_wake, &reporter)));
             // A panic would otherwise leave the sync shown as running forever
             if let Err(panic) = run.await {
@@ -321,7 +376,7 @@ impl Coordinator {
 
     /// Run one cycle of every sync, a full sync with `full`.
     pub async fn run_once(config: &Config, full: bool) -> Result<bool> {
-        let store = Arc::new(FsStateStore::new(config.resolve_state_dir()?)?);
+        let store = prepare(config)?;
         let mut all_ok = true;
         let semaphores = build_semaphores(config);
 
@@ -330,7 +385,14 @@ impl Coordinator {
             info!(sync = %sync_config.name, "sync disabled, skipped");
         }
         for sync_config in config.syncs.iter().filter(|s| s.enabled) {
-            let mut runner = build_runner(config, sync_config, &semaphores, store.clone())?;
+            let mut runner = match build_runner(config, sync_config, &semaphores, store.clone()) {
+                Ok(runner) => runner,
+                Err(e) => {
+                    error!(sync = %sync_config.name, error = %e, "cannot start the sync");
+                    all_ok = false;
+                    continue;
+                }
+            };
             let result = if full {
                 runner.full_sync_once().await
             } else {
@@ -711,7 +773,7 @@ transforms = [
     }
 
     #[tokio::test]
-    async fn test_run_once_rejects_unresolvable_credential() {
+    async fn test_run_once_reports_a_sync_it_cannot_start() {
         let server = MockServer::start().await;
         let dir = state_dir("run-once-cred");
         let cfg = config(
@@ -721,9 +783,66 @@ transforms = [
             "",
         );
 
-        let err = Coordinator::run_once(&cfg, false).await.unwrap_err();
-        assert!(err.to_string().contains("account 'home'"), "{err}");
+        assert!(!Coordinator::run_once(&cfg, false).await.unwrap());
         assert!(server.received_requests().await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_a_sync_that_cannot_start_reports_it_and_tries_again() {
+        let server = MockServer::start().await;
+        let dir = state_dir("start-cred");
+        let spare = r#"
+[calendars.spare]
+account = "work"
+url = "SPARE"
+
+[syncs.work-to-spare]
+source = "work"
+target = "spare"
+interval = "1h"
+"#
+        .replace("SPARE", &format!("{}/spare/", server.uri()));
+        let cfg = config(
+            &server,
+            &dir,
+            r#"{ env = "CAPYCAL_TEST_UNSET_PASSWORD_VAR" }"#,
+            &spare,
+        );
+
+        let mut coordinator = Coordinator::new();
+        let mut status = coordinator.status();
+        coordinator.start(&cfg).unwrap();
+        let failed = |all: &Vec<SyncStatus>| {
+            all.iter().any(|s| {
+                s.name == "work-to-home"
+                    && matches!(&s.last_result, Some(Err(e))
+                        if e.contains("target calendar 'home' (account 'home')"))
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), status.wait_for(failed))
+            .await
+            .expect("the failed start was not reported")
+            .unwrap();
+        // The other sync runs
+        assert_eq!(coordinator.runners.len(), 2);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the other sync did not run");
+
+        // Sync Now tries to build it again
+        status.mark_unchanged();
+        assert!(coordinator.sync_now(Some("work-to-home")));
+        tokio::time::timeout(Duration::from_secs(5), status.changed())
+            .await
+            .expect("no second try")
+            .unwrap();
+        assert!(failed(&status.borrow()));
+        coordinator.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1095,8 +1214,8 @@ transforms = [
         let bad = config(
             &server,
             &dir,
-            r#"{ env = "CAPYCAL_TEST_UNSET_PASSWORD_VAR" }"#,
-            "",
+            "\"p\"",
+            "[[syncs.work-to-home.transforms]]\nfield = \"SUMMARY\"\naction = \"replace_field_regex\"\npattern = \"(\"",
         );
 
         let mut coordinator = Coordinator::new();

@@ -27,6 +27,10 @@ pub enum Error {
     #[error("EventKit error: {0}")]
     EventKit(String),
 
+    /// Calendar.app lists calendars, but not this one: it is gone.
+    #[error("calendar '{0}' not found in Calendar.app")]
+    EventKitCalendarNotFound(String),
+
     #[error("iCal parsing error: {0}")]
     ICalParse(String),
 

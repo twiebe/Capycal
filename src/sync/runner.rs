@@ -86,6 +86,10 @@ impl Wake {
         self.full_sync.store(true, Ordering::SeqCst);
         self.notify.notify_one();
     }
+
+    pub(crate) async fn notified(&self) {
+        self.notify.notified().await;
+    }
 }
 
 pub struct SyncRunner<Src: EventSource, Snk: EventSink, St: StateStore> {
@@ -831,10 +835,7 @@ impl<Src: EventSource, Snk: EventSink + Clone + 'static, St: StateStore> SyncRun
     /// The wait before the next cycle: the interval, or after `failures`
     /// failed cycles in a row the next of `ERROR_RETRY`, at most the interval.
     fn next_wait(&self, failures: usize) -> Duration {
-        match failures.checked_sub(1) {
-            Some(i) => ERROR_RETRY[i.min(ERROR_RETRY.len() - 1)].min(self.interval),
-            None => self.interval,
-        }
+        next_wait(failures, self.interval)
     }
 
     fn prepare_event(
@@ -1040,9 +1041,22 @@ fn rebuild_mapping<S>(
     rebuilt
 }
 
-/// Resolves once shutdown is signalled, and never if the sender is gone without signalling.
+/// The wait before the next try: `interval`, or after `failures` failures
+/// in a row the next of `ERROR_RETRY`, at most `interval`.
+pub(crate) fn next_wait(failures: usize, interval: Duration) -> Duration {
+    match failures.checked_sub(1) {
+        Some(i) => ERROR_RETRY[i.min(ERROR_RETRY.len() - 1)].min(interval),
+        None => interval,
+    }
+}
+
 /// Name the calendar an error of a cycle came from. A cancellation stays one.
-fn calendar_error(side: &'static str, calendar: &str, account: &Option<String>, e: Error) -> Error {
+pub(crate) fn calendar_error(
+    side: &'static str,
+    calendar: &str,
+    account: &Option<String>,
+    e: Error,
+) -> Error {
     match e {
         Error::Cancelled => e,
         e => Error::Calendar {
@@ -1054,7 +1068,8 @@ fn calendar_error(side: &'static str, calendar: &str, account: &Option<String>, 
     }
 }
 
-async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+/// Resolves once shutdown is signalled, and never if the sender is gone without signalling.
+pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     if shutdown.wait_for(|&stop| stop).await.is_err() {
         std::future::pending::<()>().await;
     }

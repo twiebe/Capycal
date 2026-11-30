@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::ical::transform::{Action, Condition, Test, Transform};
 use crate::ical::window::Window;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The config format version, see `config_migrate`.
@@ -30,7 +30,7 @@ pub struct Config {
     pub config_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
     pub state_dir: Option<PathBuf>,

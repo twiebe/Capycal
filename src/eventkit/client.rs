@@ -137,9 +137,13 @@ impl EventKitClient {
             }
         }
 
-        Err(Error::EventKit(format!(
-            "calendar '{query}' not found in Calendar.app. Use --discover-eventkit to list available calendars",
-        )))
+        // Right after login Calendar.app may not list its calendars yet
+        if calendars.count() == 0 {
+            return Err(Error::EventKit(format!(
+                "calendar '{query}' not found: Calendar.app lists no calendars (yet)"
+            )));
+        }
+        Err(Error::EventKitCalendarNotFound(query.to_string()))
     }
 
     fn nsdate_from_offset(days_offset: i64) -> Retained<NSDate> {

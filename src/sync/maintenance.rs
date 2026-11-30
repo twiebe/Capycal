@@ -251,11 +251,12 @@ async fn marked_caldav_events(
 /// Count the Calendar.app events carrying the notes marker of `sync`.
 #[cfg(target_os = "macos")]
 async fn eventkit_count(calendar: String, sync: String, source: String) -> Result<usize> {
-    tokio::task::spawn_blocking(move || {
+    let counted = tokio::task::spawn_blocking(move || {
         crate::eventkit::count_events_by_marker(&calendar, &sync, &source)
     })
     .await
-    .map_err(|e| Error::EventKit(e.to_string()))?
+    .map_err(|e| Error::EventKit(e.to_string()))?;
+    gone_is_empty(counted, 0)
 }
 
 /// Delete the Calendar.app events carrying the notes marker of `sync`.
@@ -266,11 +267,24 @@ async fn eventkit_delete(
     source: String,
     progress: Progress,
 ) -> Result<(usize, usize)> {
-    tokio::task::spawn_blocking(move || {
+    let deleted = tokio::task::spawn_blocking(move || {
         crate::eventkit::delete_events_by_marker(&calendar, &sync, &source, &*progress)
     })
     .await
-    .map_err(|e| Error::EventKit(e.to_string()))?
+    .map_err(|e| Error::EventKit(e.to_string()))?;
+    gone_is_empty(deleted, (0, 0))
+}
+
+/// A Calendar.app calendar that is gone keeps no events to remove.
+#[cfg(any(target_os = "macos", test))]
+fn gone_is_empty<T>(result: Result<T>, empty: T) -> Result<T> {
+    match result {
+        Err(Error::EventKitCalendarNotFound(calendar)) => {
+            warn!(calendar, "target calendar not found, no events to remove");
+            Ok(empty)
+        }
+        result => result,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -347,6 +361,15 @@ pub(crate) mod tests {
     use crate::cli::tests::{caldav_config, state_dir};
     use wiremock::matchers::{body_string_contains, header, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn test_a_gone_calendar_app_calendar_has_no_events_to_remove() {
+        let gone = Err(Error::EventKitCalendarNotFound("Old".into()));
+        assert_eq!(gone_is_empty(gone, (0, 0)).unwrap(), (0, 0));
+        // Calendar.app still loading is no proof the calendar is gone
+        let loading: Result<usize> = Err(Error::EventKit("lists no calendars (yet)".into()));
+        assert!(gone_is_empty(loading, 0).is_err());
+    }
 
     #[test]
     fn test_next_event_is_the_first_one_ahead() {

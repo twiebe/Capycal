@@ -69,7 +69,7 @@ The app is not notarized. Right-click `Capycal.app` in Finder and choose **Open*
 
 - Check System Settings > Privacy & Security > Calendars. The permission belongs to "Capycal" for the app, to the terminal app for the CLI in a terminal, and to the `capycal` binary for a LaunchAgent (see [Permissions](concepts/calendar-app.md#permissions)).
 - If you denied the prompt once, macOS doesn't ask again. Enable Capycal in the settings, or reset it with `tccutil reset Calendar app.capycal` (app) and start again.
-- `calendar '...' not found in Calendar.app`: compare the `eventkit_calendar` value with the output of `capycal --discover-eventkit`.
+- `calendar '...' not found in Calendar.app`: the calendar is gone, for example after its account was set up again in Calendar.app or its server moved the calendars, which gives them new identifiers. Only the syncs using it stop; the others keep running. In the app, choose another calendar for the sync in Settings (the old one shows "Not found in Calendar.app"); copies in a target that is gone count as removed. With the CLI, compare the `eventkit_calendar` value with the output of `capycal --discover-eventkit`. Capycal tries the sync again after a few minutes, so a calendar Calendar.app lists only a while after login starts by itself.
 - Events outside the [event window](concepts/syncs.md#event-window) are not synced.
 
 ### Linux desktop app
