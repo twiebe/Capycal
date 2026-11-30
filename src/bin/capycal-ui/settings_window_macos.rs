@@ -2842,7 +2842,13 @@ impl SettingsWindow {
                 entry.setIndentationLevel(1);
             }
             if let Some(hint) = &item.hint {
-                entry.setToolTip(Some(&NSString::from_str(hint)));
+                let hint = NSString::from_str(hint);
+                // Subtitles came with macOS 14.4, before it a tooltip
+                if entry.respondsToSelector(sel!(setSubtitle:)) {
+                    entry.setSubtitle(Some(&hint));
+                } else {
+                    entry.setToolTip(Some(&hint));
+                }
             }
             menu.addItem(&entry);
         }
