@@ -47,6 +47,10 @@ The feed's address is wrong or no longer valid, for example after resetting Goog
 
 The calendar's address no longer exists on the server, for example after a server migration gave the calendar a new address. The error names the calendar and its account, and whether it is the sync's source or target. List the account's calendars with **Discover** (or `capycal --discover`) and pick the calendar again in the sync, or put its new address into the calendar's `url`. A target that answers 404 has no events to remove, so changing the target of the sync removes nothing from it.
 
+### "no calendar '...' on the server, choose it again or check jmap_calendar"
+
+The JMAP account no longer has a calendar with this id or name, for example after it was deleted or the server was migrated. Capycal looks the calendar up again every cycle, so one recreated under the same name is found by itself. Otherwise choose the calendar again in the sync in Settings (the old one shows "Not found on the server"), or put an id from `capycal --discover-jmap <server>` into `jmap_calendar`. A target that is gone has no events to remove, so changing the target of the sync removes nothing from it.
+
 ### Blockers in the wrong place with a time condition
 
 A condition on the start (`days`, `start_time`, `end_time`) uses the timezone of the machine running Capycal, which is often UTC on servers and in containers. See [Timezone](cookbook/time-filters.md#timezone).
