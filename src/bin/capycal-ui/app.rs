@@ -515,7 +515,10 @@ impl App {
             Update::ConfigReady(Ok(())) => self.open_config(),
             Update::ConfigReady(Err(message)) => self.show_error("Edit Config", &message),
             Update::ReloadFailed => self.show_config_problem(),
-            Update::KeychainNotice(accounts) => self.explain_keychain(&accounts),
+            Update::KeychainNotice {
+                accounts,
+                calendars,
+            } => self.explain_keychain(&accounts, calendars),
             Update::AskPasswords(accounts) => self.ask_passwords(accounts),
             Update::PasswordStored { account, result } => {
                 if result.is_ok() {
@@ -719,7 +722,7 @@ impl App {
 
     /// Say why macOS is about to ask for the Keychain; the backend waits
     /// until the note is closed.
-    fn explain_keychain(&mut self, accounts: &[String]) {
+    fn explain_keychain(&mut self, accounts: &[String], calendars: bool) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -729,9 +732,13 @@ impl App {
         };
         self.keychain_window = Some(DialogWindow::open(
             mtm,
-            "key.fill",
+            if accounts.is_empty() {
+                "calendar"
+            } else {
+                "key.fill"
+            },
             None,
-            &keychain_notice::view(accounts),
+            &keychain_notice::view(accounts, calendars),
             notify,
         ));
     }

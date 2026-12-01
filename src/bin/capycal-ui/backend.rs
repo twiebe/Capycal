@@ -173,9 +173,12 @@ pub enum Update {
     /// The config was (re)loaded or failed to; the Settings window rereads it.
     ConfigChanged,
     /// macOS would ask before capycal reads the Keychain entries of these
-    /// accounts. The backend loads the config after
-    /// `Command::KeychainNoticeClosed`.
-    KeychainNotice(Vec<String>),
+    /// accounts, or for calendar access. The backend asks for all of it at
+    /// once after `Command::KeychainNoticeClosed`, then loads the config.
+    KeychainNotice {
+        accounts: Vec<String>,
+        calendars: bool,
+    },
     /// The keychain has no password for these accounts; the app asks for
     /// them. Sent once per account and run.
     AskPasswords(Vec<String>),
@@ -186,9 +189,14 @@ pub enum Update {
     },
 }
 
-/// The keychain functions the backend calls; tests replace them.
+/// The keychain and Calendar.app access functions the backend calls; tests
+/// replace them.
 #[derive(Clone, Copy)]
 pub struct Keychain {
+    /// Whether macOS has yet to ask for calendar access.
+    pub calendars_undetermined: fn() -> bool,
+    /// Ask for calendar access now.
+    pub ask_calendars: fn() -> Result<(), String>,
     pub password: fn(&str) -> Result<String, String>,
     pub set: fn(&str, &str) -> Result<(), String>,
     pub delete: fn(&str) -> Result<(), String>,
@@ -208,6 +216,8 @@ impl Default for Keychain {
             delete: |name| capycal::delete_keychain_password(name).map_err(|e| e.to_string()),
             prompts: capycal::keychain_would_prompt,
             missing: capycal::keychain_entry_missing,
+            calendars_undetermined: capycal::eventkit_access_undetermined,
+            ask_calendars: || capycal::request_eventkit_access().map_err(|e| e.to_string()),
         }
     }
 }
@@ -332,6 +342,8 @@ impl<F: Fn(Update) + Send + Sync + 'static> Backend<F> {
     pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut status = self.coordinator.status();
         let (_watcher, mut changes) = watch_config(&self.config_path).unzip();
+        // A password read once is not read again, so macOS asks only once
+        capycal::remember_keychain_passwords();
         let Some(early) = self.explain_keychain(&mut commands).await else {
             return;
         };
@@ -410,9 +422,10 @@ impl<F: Fn(Update) + Send + Sync + 'static> Backend<F> {
     }
 
     /// Before the first load reads the Keychain: when macOS would ask
-    /// about an account's entry, have the app explain why and wait until
-    /// its note is closed. Returns the commands that came meanwhile, None
-    /// after a shutdown.
+    /// about an account's entry or for calendar access, have the app
+    /// explain why, wait until its note is closed and then ask for all of
+    /// it at once, so nothing asks later on. Returns the commands that came
+    /// meanwhile, None after a shutdown.
     async fn explain_keychain(
         &mut self,
         commands: &mut mpsc::UnboundedReceiver<Command>,
@@ -422,24 +435,45 @@ impl<F: Fn(Update) + Send + Sync + 'static> Backend<F> {
         let Ok((config, _)) = Config::read(&self.config_path) else {
             return Some(early);
         };
-        let prompts = self.keychain.prompts;
-        let accounts = tokio::task::spawn_blocking(move || {
-            keychain_accounts(&config)
+        let keychain = self.keychain;
+        // Every account, not only those of a sync: Settings reads the others.
+        // Settings also lists Calendar.app; without syncs the first-run
+        // wizard asks for it only once the user picks Calendar.app.
+        let set_up = !config.syncs.is_empty();
+        let (entries, calendars) = tokio::task::spawn_blocking(move || {
+            let entries: Vec<(String, String)> = keychain_accounts(&config, false)
                 .into_iter()
-                .filter(|(_, entry)| prompts(entry))
-                .map(|(account, _)| account)
-                .collect::<Vec<_>>()
+                .filter(|(_, entry)| (keychain.prompts)(entry))
+                .collect();
+            (entries, set_up && (keychain.calendars_undetermined)())
         })
         .await
         .unwrap_or_default();
-        if accounts.is_empty() {
+        if entries.is_empty() && !calendars {
             return Some(early);
         }
-        info!(?accounts, "macOS will ask for the Keychain");
-        (self.notify)(Update::KeychainNotice(accounts));
+        let accounts: Vec<String> = entries.iter().map(|(a, _)| a.clone()).collect();
+        info!(?accounts, calendars, "macOS will ask for access");
+        (self.notify)(Update::KeychainNotice {
+            accounts,
+            calendars,
+        });
         loop {
             match commands.recv().await? {
-                Command::KeychainNoticeClosed => return Some(early),
+                Command::KeychainNoticeClosed => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (account, entry) in entries {
+                            if let Err(e) = (keychain.password)(&entry) {
+                                warn!(account, error = %e, "cannot read the password");
+                            }
+                        }
+                        if calendars && let Err(e) = (keychain.ask_calendars)() {
+                            warn!(error = %e, "no calendar access");
+                        }
+                    })
+                    .await;
+                    return Some(early);
+                }
                 command @ Command::Shutdown(_) => {
                     self.handle(command).await;
                     return None;
@@ -487,7 +521,7 @@ impl<F: Fn(Update) + Send + Sync + 'static> Backend<F> {
             Problem::Config(e.to_string())
         })?;
         let keychain = self.keychain;
-        let entries = keychain_accounts(&config);
+        let entries = keychain_accounts(&config, true);
         let missing: Vec<String> = tokio::task::spawn_blocking(move || {
             entries
                 .into_iter()
@@ -1013,14 +1047,20 @@ impl<F: Fn(Update) + Send + Sync + 'static> Backend<F> {
 /// CLI holding it is a state the app shows instead.
 /// The accounts of the enabled syncs whose password is in the Keychain, by
 /// name, with their entry.
-fn keychain_accounts(config: &Config) -> Vec<(String, String)> {
-    let used: std::collections::BTreeSet<&str> = config
-        .syncs
-        .iter()
-        .filter(|s| s.enabled)
-        .flat_map(|s| [&s.source, &s.target])
-        .filter_map(|c| config.calendars.get(c)?.account.as_deref())
-        .collect();
+/// The accounts with a Keychain password and their entries: all of them,
+/// or only those of enabled syncs.
+fn keychain_accounts(config: &Config, only_used: bool) -> Vec<(String, String)> {
+    let used: std::collections::BTreeSet<&str> = if only_used {
+        config
+            .syncs
+            .iter()
+            .filter(|s| s.enabled)
+            .flat_map(|s| [&s.source, &s.target])
+            .filter_map(|c| config.calendars.get(c)?.account.as_deref())
+            .collect()
+    } else {
+        config.accounts.keys().map(String::as_str).collect()
+    };
     used.into_iter()
         .filter_map(|name| match &config.accounts.get(name)?.password {
             Credential::Keychain { keychain } => Some((name.to_string(), keychain.clone())),
@@ -1658,6 +1698,8 @@ fields = ["DTSTART"]
             },
             prompts: |_| false,
             missing: |name| !in_keychain(name),
+            calendars_undetermined: || false,
+            ask_calendars: || Ok(()),
         }
     }
 
@@ -1782,7 +1824,10 @@ fields = ["DTSTART"]
         let mut backend = Running { tx, updates, task };
         assert_eq!(
             backend.next(|_| true).await,
-            Update::KeychainNotice(vec!["acc".to_string()])
+            Update::KeychainNotice {
+                accounts: vec!["acc".to_string()],
+                calendars: false
+            }
         );
         // Nothing loads while the note is open
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1793,6 +1838,84 @@ fields = ["DTSTART"]
         backend.tx.send(Command::KeychainNoticeClosed).unwrap();
         backend.running(&["a-to-b"]).await;
         backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_notice_covers_every_account_and_calendars_then_asks_at_once() {
+        static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let server = MockServer::start().await;
+        let dir = test_dir("notice-all");
+        let path = write_config(&dir, "a-to-b", &server);
+        let plain = std::fs::read_to_string(&path).unwrap();
+        let toml = plain.replace(
+            "password = \"p\"",
+            "password = { keychain = \"kc-all-acc\" }",
+        ) + "\n[accounts.spare]\nurl = \"https://other.example.com/\"\nusername = \"u\"\npassword = { keychain = \"kc-all-spare\" }\n";
+        std::fs::write(&path, &toml).unwrap();
+        let (tx_updates, updates) = mpsc::unbounded_channel();
+        let backend = Backend::new(path.clone(), move |u| {
+            let _ = tx_updates.send(u);
+        })
+        .with_keychain(Keychain {
+            password: |name| {
+                ASKED.lock().unwrap().push(name.to_string());
+                Ok("p".to_string())
+            },
+            prompts: |name| name.starts_with("kc-all-"),
+            calendars_undetermined: || true,
+            ask_calendars: || {
+                ASKED.lock().unwrap().push("calendars".to_string());
+                Ok(())
+            },
+            ..test_keychain()
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(backend.run(rx));
+        let mut backend = Running { tx, updates, task };
+        // The unused account too: Settings would read it later
+        assert_eq!(
+            backend.next(|_| true).await,
+            Update::KeychainNotice {
+                accounts: vec!["acc".to_string(), "spare".to_string()],
+                calendars: true
+            }
+        );
+        assert!(ASKED.lock().unwrap().is_empty());
+        // Keep the load away from the real store
+        std::fs::write(&path, &plain).unwrap();
+        backend.tx.send(Command::KeychainNoticeClosed).unwrap();
+        backend.running(&["a-to-b"]).await;
+        assert_eq!(
+            *ASKED.lock().unwrap(),
+            ["kc-all-acc", "kc-all-spare", "calendars"]
+        );
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_no_calendar_question_before_the_first_sync() {
+        let dir = test_dir("notice-unset");
+        let path = dir.join("capycal.toml");
+        std::fs::write(&path, "version = 2\n").unwrap();
+        let (tx_updates, mut updates) = mpsc::unbounded_channel();
+        let backend = Backend::new(path, move |u| {
+            let _ = tx_updates.send(u);
+        })
+        .with_keychain(Keychain {
+            calendars_undetermined: || true,
+            ..test_keychain()
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(backend.run(rx));
+        // The wizard asks once the user picks Calendar.app
+        assert!(!matches!(
+            updates.recv().await,
+            Some(Update::KeychainNotice { .. })
+        ));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.send(Command::Shutdown(done_tx)).unwrap();
+        task.await.unwrap();
+        done_rx.recv().unwrap();
     }
 
     #[tokio::test]
@@ -1863,7 +1986,7 @@ fields = ["DTSTART"]
         let task = tokio::spawn(backend.run(rx));
         assert!(matches!(
             updates.recv().await,
-            Some(Update::KeychainNotice(_))
+            Some(Update::KeychainNotice { .. })
         ));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         tx.send(Command::Shutdown(done_tx)).unwrap();

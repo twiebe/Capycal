@@ -1,7 +1,8 @@
 //! Passwords in the platform credential store: the macOS Keychain, or the
 //! Secret Service on Linux.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// The service of every capycal entry; the entry name is the account's.
 pub const SERVICE: &str = "app.capycal";
@@ -15,6 +16,38 @@ enum Store {
     Native,
     #[cfg(test)]
     Test,
+}
+
+/// The passwords read so far in this process, once `remember_passwords`
+/// switched it on (the desktop apps), so macOS asks at most once per entry
+/// and run even when the user chose Allow instead of Always Allow. A refusal
+/// (Deny) on macOS is kept too, as its message. The writes below keep it current.
+/// The CLI reads the store at every reload.
+type Read = HashMap<String, Result<String, String>>;
+static READ: Mutex<Option<Read>> = Mutex::new(None);
+
+/// Keep the passwords read for the rest of the process.
+pub fn remember_passwords() {
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    read.get_or_insert_with(HashMap::new);
+}
+
+/// Keep what reading `name` gave; None forgets it.
+fn remember(name: &str, read: Option<Result<String, String>>) {
+    let mut all = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(all) = all.as_mut() else {
+        return;
+    };
+    match read {
+        Some(read) => all.insert(name.to_string(), read),
+        None => all.remove(name),
+    };
+}
+
+fn remembered(name: &str) -> Option<keyring_core::Result<String>> {
+    let read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let found = read.as_ref()?.get(name)?.clone();
+    Some(found.map_err(|e| keyring_core::Error::NoStorageAccess(e.into())))
 }
 
 /// Make the platform store the default, unless a store was chosen already.
@@ -44,21 +77,36 @@ fn set_native_store() -> keyring_core::Result<()> {
     Err(keyring_core::Error::NoDefaultStore)
 }
 
-/// The password stored under `name`.
+/// The password stored under `name`; read from the store once per process.
 pub fn password(name: &str) -> keyring_core::Result<String> {
+    if let Some(read) = remembered(name) {
+        return read;
+    }
     init();
-    keyring_core::Entry::new(SERVICE, name)?.get_password()
+    let read = keyring_core::Entry::new(SERVICE, name)?.get_password();
+    match &read {
+        Ok(password) => remember(name, Some(Ok(password.clone()))),
+        // A missing entry may be added by hand, and the Secret Service
+        // may only be starting at login: only a macOS refusal is final
+        Err(keyring_core::Error::NoEntry) => {}
+        Err(e) if cfg!(target_os = "macos") => remember(name, Some(Err(e.to_string()))),
+        Err(_) => {}
+    }
+    read
 }
 
 /// Store `password` under `name`, replacing an existing one.
 pub fn set_password(name: &str, password: &str) -> keyring_core::Result<()> {
     init();
-    keyring_core::Entry::new(SERVICE, name)?.set_password(password)
+    keyring_core::Entry::new(SERVICE, name)?.set_password(password)?;
+    remember(name, Some(Ok(password.to_string())));
+    Ok(())
 }
 
 /// Remove the entry `name`. A missing entry is fine.
 pub fn delete_password(name: &str) -> keyring_core::Result<()> {
     init();
+    remember(name, None);
     match keyring_core::Entry::new(SERVICE, name)?.delete_credential() {
         Err(keyring_core::Error::NoEntry) => Ok(()),
         other => other,
@@ -175,6 +223,37 @@ mod tests {
         delete_password("test-renamed").unwrap();
         assert!(matches!(
             password("test-renamed"),
+            Err(keyring_core::Error::NoEntry)
+        ));
+    }
+
+    #[test]
+    fn test_remembered_passwords_follow_the_writes() {
+        use_test_store();
+        let store = |name: &str, p: &str| {
+            keyring_core::Entry::new(SERVICE, name)
+                .unwrap()
+                .set_password(p)
+                .unwrap()
+        };
+        remember_passwords();
+        store("test-remember", "one");
+        assert_eq!(password("test-remember").unwrap(), "one");
+        // Read once: a change behind its back is not read again
+        store("test-remember", "two");
+        assert_eq!(password("test-remember").unwrap(), "one");
+        // its own writes are
+        set_password("test-remember", "three").unwrap();
+        assert_eq!(password("test-remember").unwrap(), "three");
+        rename_entry("test-remember", "test-remembered").unwrap();
+        assert!(matches!(
+            password("test-remember"),
+            Err(keyring_core::Error::NoEntry)
+        ));
+        assert_eq!(password("test-remembered").unwrap(), "three");
+        delete_password("test-remembered").unwrap();
+        assert!(matches!(
+            password("test-remembered"),
             Err(keyring_core::Error::NoEntry)
         ));
     }

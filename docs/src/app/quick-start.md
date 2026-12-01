@@ -44,7 +44,7 @@ You can still edit it by hand with **Open in Editor…** under Settings > Genera
 
 ## 4. Allow calendar access
 
-If you have not allowed calendar access yet, macOS asks on the first sync. Allow it. If you dismissed the prompt, enable Capycal in System Settings > Privacy & Security > Calendars and choose **Sync Now**.
+If you have not allowed calendar access yet, macOS asks on the first sync, or at the next start of the app together with any Keychain question. Allow it. If you dismissed the prompt, enable Capycal in System Settings > Privacy & Security > Calendars and choose **Sync Now**.
 
 ## 5. Check the status
 

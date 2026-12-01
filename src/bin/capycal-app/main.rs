@@ -17,6 +17,8 @@ mod backend;
 #[path = "../capycal-ui/dialog.rs"]
 #[allow(dead_code)]
 mod dialog;
+#[path = "../capycal-ui/keychain_notice.rs"]
+mod keychain_notice;
 #[path = "../capycal-ui/logview.rs"]
 #[allow(dead_code)]
 mod logview;

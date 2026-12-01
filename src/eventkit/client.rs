@@ -179,6 +179,17 @@ impl EventKitClient {
 }
 
 /// Delete all events from an EventKit calendar. Returns (deleted, errors).
+/// Whether macOS has yet to ask for calendar access. Asks nothing itself.
+pub fn access_undetermined() -> bool {
+    let status = unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) };
+    status == objc2_event_kit::EKAuthorizationStatus::NotDetermined
+}
+
+/// Ask for calendar access now, as the first use would.
+pub fn request_access() -> Result<()> {
+    objc2::rc::autoreleasepool(|_| EventKitClient::request_access(&EventKitClient::create_store()))
+}
+
 pub fn delete_all_events(calendar_name: &str, progress: &dyn Fn(usize)) -> Result<(usize, usize)> {
     delete_matching_events(calendar_name, |_| true, progress)
 }

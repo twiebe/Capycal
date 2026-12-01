@@ -5,9 +5,22 @@ mod client;
 
 #[cfg(target_os = "macos")]
 pub use client::{
-    EventKitClient, count_all_events, count_events_by_marker, delete_all_events,
-    delete_events_by_marker,
+    EventKitClient, access_undetermined, count_all_events, count_events_by_marker,
+    delete_all_events, delete_events_by_marker, request_access,
 };
+
+/// Other platforms have no Calendar.app to ask about.
+#[cfg(not(target_os = "macos"))]
+pub fn access_undetermined() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_access() -> crate::error::Result<()> {
+    Err(crate::error::Error::EventKit(
+        "Calendar.app is only available on macOS".to_string(),
+    ))
+}
 
 /// A calendar of Calendar.app.
 #[derive(Debug, Clone, PartialEq, Eq)]

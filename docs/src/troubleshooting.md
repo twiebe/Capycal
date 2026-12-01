@@ -59,7 +59,7 @@ A condition on the start (`days`, `start_time`, `end_time`) uses the timezone of
 
 ### macOS asks for the Keychain password after an update
 
-macOS ties the permission to read a Keychain item to the exact build of the app, since Capycal is not signed with an Apple Developer ID. **Always Allow** keeps it until the next update; after an update macOS asks once more for each account. The app explains this before the prompt appears. To avoid the prompts, take the password from a file or an environment variable instead (see [Credentials](concepts/calendars.md#passwords)).
+macOS ties the permission to read a Keychain item to the exact build of the app, since Capycal is not signed with an Apple Developer ID. **Always Allow** keeps it until the next update; after an update macOS asks once more for each account. The app explains this before the prompts appear and has macOS ask about every account at once, at start. To avoid the prompts, take the password from a file or an environment variable instead (see [Credentials](concepts/calendars.md#passwords)).
 
 ### "No password for ..." after switching the desktop or keyring
 

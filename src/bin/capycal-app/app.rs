@@ -21,6 +21,7 @@ use crate::autostart;
 use crate::backend::{Backend, Command, Snapshot, Update, ensure_config_file, other_desktop_app};
 use crate::dialog_window::{DialogInput, DialogWindow};
 use crate::icons;
+use crate::keychain_notice;
 use crate::log_window::LogWindow;
 use crate::menu::{self, Action};
 use crate::menu_window::MenuWindow;
@@ -72,6 +73,7 @@ struct App {
     purge_all_window: Option<(DialogWindow, PurgeAllDialog)>,
     password_window: Option<(DialogWindow, PasswordPrompt)>,
     sponsor_window: Option<DialogWindow>,
+    keychain_window: Option<DialogWindow>,
     /// The Settings screen lives on while its save runs, even if the
     /// window was closed.
     settings: Option<SettingsScreen>,
@@ -211,6 +213,7 @@ impl App {
             purge_all_window: None,
             password_window: None,
             sponsor_window: None,
+            keychain_window: None,
             settings: None,
             last_selection: None,
             settings_window: None,
@@ -283,8 +286,11 @@ impl App {
             Update::ConfigReady(Ok(())) => self.open_config(),
             Update::ConfigReady(Err(message)) => show_error("Edit Config", &message),
             Update::ReloadFailed => self.show_config_problem(),
-            // Only macOS asks before an app reads a Keychain entry
-            Update::KeychainNotice(_) => self.send(Command::KeychainNoticeClosed),
+            // Only on macOS
+            Update::KeychainNotice {
+                accounts,
+                calendars,
+            } => self.explain_keychain(&accounts, calendars),
             Update::AskPasswords(accounts) => self.ask_passwords(accounts),
             Update::PasswordStored { account, result } => {
                 if result.is_ok() {
@@ -669,6 +675,27 @@ impl App {
             notify,
         );
         self.sponsor_window = Some(window);
+    }
+
+    /// Why macOS asks next; the backend asks once the note is closed.
+    fn explain_keychain(&mut self, accounts: &[String], calendars: bool) {
+        let this = self.this.clone();
+        let notify = move |_| defer(&this, |app| app.on_keychain_notice_closed());
+        let window = DialogWindow::open(
+            "Capycal",
+            icons::APP,
+            None,
+            &keychain_notice::view(accounts, calendars),
+            notify,
+        );
+        self.keychain_window = Some(window);
+    }
+
+    fn on_keychain_notice_closed(&mut self) {
+        // Dropping the window closes it without another Closed event
+        if self.keychain_window.take().is_some() {
+            self.send(Command::KeychainNoticeClosed);
+        }
     }
 
     fn on_sponsor_input(&mut self, input: DialogInput) {
