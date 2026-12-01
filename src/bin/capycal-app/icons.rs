@@ -100,6 +100,7 @@ pub fn flatpak_id() -> Option<String> {
 
 /// The tray icon of `state`. A Flatpak exports only icons named after its ID
 /// and a dot, and the tray host outside the sandbox finds no others.
+#[cfg(any(target_os = "linux", test))]
 pub fn tray_name(state: crate::menu::Icon, flatpak: Option<&str>) -> String {
     use crate::menu::Icon;
     let name = match state {
@@ -117,6 +118,7 @@ pub fn tray_name(state: crate::menu::Icon, flatpak: Option<&str>) -> String {
 /// Where a tray host looks for the tray icons. Empty when they are
 /// installed: GNOME's AppIndicator extension then searches only this path.
 /// A Flatpak's path is not visible outside, its icons are exported.
+#[cfg(any(target_os = "linux", test))]
 pub fn tray_theme_path() -> String {
     if installed() || flatpak_id().is_some() {
         String::new()
