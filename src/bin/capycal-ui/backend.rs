@@ -216,7 +216,12 @@ impl Default for Keychain {
             delete: |name| capycal::delete_keychain_password(name).map_err(|e| e.to_string()),
             prompts: capycal::keychain_would_prompt,
             missing: capycal::keychain_entry_missing,
-            calendars_undetermined: capycal::eventkit_access_undetermined,
+            calendars_undetermined: if cfg!(test) {
+                // Tests never ask macOS, whatever the machine allowed
+                || false
+            } else {
+                capycal::eventkit_access_undetermined
+            },
             ask_calendars: || capycal::request_eventkit_access().map_err(|e| e.to_string()),
         }
     }
