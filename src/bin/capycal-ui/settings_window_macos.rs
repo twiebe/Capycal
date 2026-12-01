@@ -1876,7 +1876,7 @@ impl SettingsWindow {
                 self.add(&row);
                 Drawn::SyncLink(icon)
             }
-            Control::Empty(text) => {
+            Control::Empty(text, button) => {
                 // Nothing here yet, quietly: not a problem
                 let icon = symbol_view(self.mtm, sidebar_symbol(true));
                 icon.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
@@ -1888,7 +1888,14 @@ impl SettingsWindow {
                 row.addView_inGravity(&icon, NSStackViewGravity::Center);
                 row.addView_inGravity(&label, NSStackViewGravity::Center);
                 self.add(&row);
-                Drawn::None
+                let Some(spec) = button else {
+                    return Drawn::None;
+                };
+                let b = self.pill_button(spec);
+                let line = NSStackView::new(self.mtm);
+                line.addView_inGravity(&b, NSStackViewGravity::Center);
+                self.add(&line);
+                Drawn::Buttons(vec![b])
             }
             Control::Buttons(buttons) => {
                 let row = NSStackView::new(self.mtm);
@@ -3052,6 +3059,11 @@ impl SettingsWindow {
                     Drawn::SyncLink(icon),
                 ) => {
                     icon.setContentTintColor(Some(&icon_tint(true, *active, *problem)));
+                }
+                (Control::Empty(_, Some((_, _, enabled))), Drawn::Buttons(drawn)) => {
+                    for b in drawn {
+                        b.setEnabled(*enabled);
+                    }
                 }
                 (Control::Buttons(buttons), Drawn::Buttons(drawn)) => {
                     for (b, (id, title, enabled)) in drawn.iter().zip(buttons) {

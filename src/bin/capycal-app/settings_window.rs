@@ -1776,10 +1776,22 @@ impl SettingsWindow {
                 status.show(state.as_ref());
                 let button = self.pill_button(&(id.clone(), title.clone(), *enabled));
                 button.set_valign(gtk::Align::Center);
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, GAP_L);
-                row.append(&status.row);
-                row.append(&button);
-                self.add_widget(&row);
+                // A row of the box, like macOS draws it
+                let line = gtk::Box::builder()
+                    .spacing(GAP_L)
+                    .margin_start(GAP_L)
+                    .margin_end(GAP_L)
+                    .margin_top(GAP_M)
+                    .margin_bottom(GAP_M)
+                    .build();
+                line.append(&status.row);
+                line.append(&button);
+                let row = gtk::ListBoxRow::builder()
+                    .activatable(false)
+                    .selectable(false)
+                    .child(&line)
+                    .build();
+                self.add_row(&row);
                 Drawn::Test(button, status)
             }
             Control::SyncLink {
@@ -1809,24 +1821,35 @@ impl SettingsWindow {
                 self.add_row(&row);
                 Drawn::SyncLink(icon)
             }
-            Control::Empty(text) => {
+            Control::Empty(text, button) => {
                 // Nothing here yet, quietly: not a problem
                 let line = gtk::Box::builder()
                     .spacing(GAP_M)
                     .halign(gtk::Align::Center)
-                    .margin_top(GAP_L)
-                    .margin_bottom(GAP_L)
                     .css_classes(["dim-label"])
                     .build();
                 line.append(&gtk::Image::from_icon_name(crate::icons::SYNC));
                 line.append(&gtk::Label::new(Some(text)));
+                let content = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(GAP_M)
+                    .margin_top(GAP_L)
+                    .margin_bottom(GAP_L)
+                    .build();
+                content.append(&line);
+                let drawn = button.as_ref().map(|spec| {
+                    let b = self.pill_button(spec);
+                    b.set_halign(gtk::Align::Center);
+                    content.append(&b);
+                    b
+                });
                 let row = gtk::ListBoxRow::builder()
                     .activatable(false)
                     .selectable(false)
-                    .child(&line)
+                    .child(&content)
                     .build();
                 self.add_row(&row);
-                Drawn::None
+                Drawn::Buttons(drawn.into_iter().collect())
             }
             Control::Buttons(buttons) => {
                 let row = gtk::Box::builder()
@@ -2042,6 +2065,11 @@ impl SettingsWindow {
                     },
                     Drawn::SyncLink(icon),
                 ) => side_icon_state(icon, true, *active, *problem),
+                (Control::Empty(_, Some((_, _, enabled))), Drawn::Buttons(drawn)) => {
+                    for b in drawn {
+                        b.set_sensitive(*enabled);
+                    }
+                }
                 (Control::Buttons(buttons), Drawn::Buttons(drawn)) => {
                     for (b, (id, title, enabled)) in drawn.iter().zip(buttons) {
                         // set_label would replace a sponsor button's logo

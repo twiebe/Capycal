@@ -357,8 +357,9 @@ pub enum Control {
         active: bool,
         problem: bool,
     },
-    /// A box with nothing in it yet: a quiet centered line, not a problem.
-    Empty(String),
+    /// A box with nothing in it yet: a quiet centered line, not a problem,
+    /// and the button that adds something.
+    Empty(String, Option<ButtonSpec>),
     Disclosure {
         id: FieldId,
         label: String,
@@ -408,7 +409,9 @@ impl Control {
             Control::Group(title) => format!("group {title}"),
             Control::Test { id, .. } => format!("test {id:?}"),
             Control::SyncLink { id, .. } => format!("sync link {id:?}"),
-            Control::Empty(_) => "empty".to_string(),
+            Control::Empty(_, button) => {
+                format!("empty {:?}", button.as_ref().map(|(id, _, _)| id))
+            }
             Control::Stage { label, accent } => format!("stage {label} {accent}"),
             Control::Joint { id, .. } => format!("joint {id:?}"),
             Control::GroupEnd => "group end".to_string(),
@@ -2309,7 +2312,10 @@ impl SettingsScreen {
             .unwrap_or_default();
         controls.push(Control::Group("Used by".to_string()));
         if used.is_empty() {
-            controls.push(Control::Empty("No sync uses this account yet.".to_string()));
+            controls.push(Control::Empty(
+                "No sync uses this account yet.".to_string(),
+                Some((FieldId::AddSync, "Add Sync…".to_string(), !self.saving)),
+            ));
         }
         for name in used {
             controls.push(Control::SyncLink {
@@ -5474,11 +5480,15 @@ interval = "5m"
         press(&mut s, FieldId::SidebarSync("c-to-b".into()));
         assert_eq!(*s.settings.selection(), Selection::Sync("c-to-b".into()));
         press(&mut s, FieldId::SidebarAccount("spare".into()));
-        assert!(
-            s.current_view()
-                .controls
-                .contains(&Control::Empty("No sync uses this account yet.".into()))
-        );
+        assert!(s.current_view().controls.contains(&Control::Empty(
+            "No sync uses this account yet.".into(),
+            Some((FieldId::AddSync, "Add Sync…".into(), true))
+        )));
+        // Its button starts the assistant, which comes back here on Cancel
+        press(&mut s, FieldId::AddSync);
+        assert!(s.wizard.is_some());
+        press(&mut s, FieldId::WizardCancel);
+        assert_eq!(*s.settings.selection(), Selection::Account("spare".into()));
     }
 
     #[test]
