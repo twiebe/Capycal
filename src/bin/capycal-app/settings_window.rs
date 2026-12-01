@@ -1776,22 +1776,11 @@ impl SettingsWindow {
                 status.show(state.as_ref());
                 let button = self.pill_button(&(id.clone(), title.clone(), *enabled));
                 button.set_valign(gtk::Align::Center);
-                // A row of the box, like macOS draws it
-                let line = gtk::Box::builder()
-                    .spacing(GAP_L)
-                    .margin_start(GAP_L)
-                    .margin_end(GAP_L)
-                    .margin_top(GAP_M)
-                    .margin_bottom(GAP_M)
-                    .build();
-                line.append(&status.row);
-                line.append(&button);
-                let row = gtk::ListBoxRow::builder()
-                    .activatable(false)
-                    .selectable(false)
-                    .child(&line)
-                    .build();
-                self.add_row(&row);
+                // No row: it ends the list and sits below it
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, GAP_L);
+                row.append(&status.row);
+                row.append(&button);
+                self.add_widget(&row);
                 Drawn::Test(button, status)
             }
             Control::SyncLink {
