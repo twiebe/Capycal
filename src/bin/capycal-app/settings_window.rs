@@ -10,7 +10,7 @@ use gtk::glib;
 
 use crate::settings_view::{
     ButtonSpec, Choice, ChoiceIcon, ChoiceStyle, Control, EventPreview, FieldId, HeroImage,
-    PopupItem, SettingsInput, SettingsScreen, SettingsView, SidebarItem, steps_text,
+    PopupItem, SettingsInput, SettingsScreen, SettingsView, SidebarItem, TestState, steps_text,
 };
 
 const DRAG_SVG: &[u8] = include_bytes!("icons/capycal-drag-symbolic.svg");
@@ -119,6 +119,9 @@ enum Drawn {
     Footer(gtk::Label, gtk::Image, gtk::ProgressBar, Vec<gtk::Button>),
     Buttons(Vec<gtk::Button>),
     ButtonRows(Vec<adw::ButtonRow>),
+    Test(gtk::Button, TestStatus),
+    /// The icon of a sync row, tinted like its sidebar icon.
+    SyncLink(gtk::Image),
     Disclosure(gtk::Button),
 }
 
@@ -1762,6 +1765,69 @@ impl SettingsWindow {
                 }
                 Drawn::ButtonRows(drawn)
             }
+            Control::Test {
+                id,
+                title,
+                enabled,
+                state,
+            } => {
+                // How the test went on the left, so the button stays put
+                let status = TestStatus::new();
+                status.show(state.as_ref());
+                let button = self.pill_button(&(id.clone(), title.clone(), *enabled));
+                button.set_valign(gtk::Align::Center);
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, GAP_L);
+                row.append(&status.row);
+                row.append(&button);
+                self.add_widget(&row);
+                Drawn::Test(button, status)
+            }
+            Control::SyncLink {
+                id,
+                name,
+                active,
+                problem,
+            } => {
+                let icon = gtk::Image::builder()
+                    .icon_name(crate::icons::SYNC)
+                    .pixel_size(14)
+                    .valign(gtk::Align::Center)
+                    .css_classes(["capycal-side-icon"])
+                    .build();
+                side_icon_state(&icon, true, *active, *problem);
+                let row = adw::ActionRow::builder()
+                    .title(name)
+                    .activatable(true)
+                    .build();
+                row.add_prefix(&icon);
+                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                row.upcast_ref::<gtk::Widget>().update_property(&[
+                    gtk::accessible::Property::Label(&format!("Show sync {name}")),
+                ]);
+                let id = id.clone();
+                row.connect_activated(move |_| send(SettingsInput::Pressed(id.clone())));
+                self.add_row(&row);
+                Drawn::SyncLink(icon)
+            }
+            Control::Empty(text) => {
+                // Nothing here yet, quietly: not a problem
+                let line = gtk::Box::builder()
+                    .spacing(GAP_M)
+                    .halign(gtk::Align::Center)
+                    .margin_top(GAP_L)
+                    .margin_bottom(GAP_L)
+                    .css_classes(["dim-label"])
+                    .build();
+                line.append(&gtk::Image::from_icon_name(crate::icons::SYNC));
+                line.append(&gtk::Label::new(Some(text)));
+                let row = gtk::ListBoxRow::builder()
+                    .activatable(false)
+                    .selectable(false)
+                    .child(&line)
+                    .build();
+                self.add_row(&row);
+                Drawn::None
+            }
             Control::Buttons(buttons) => {
                 let row = gtk::Box::builder()
                     .orientation(gtk::Orientation::Horizontal)
@@ -1966,6 +2032,16 @@ impl SettingsWindow {
                         b.set_sensitive(*enabled);
                     }
                 }
+                (Control::Test { enabled, state, .. }, Drawn::Test(button, status)) => {
+                    button.set_sensitive(*enabled);
+                    status.show(state.as_ref());
+                }
+                (
+                    Control::SyncLink {
+                        active, problem, ..
+                    },
+                    Drawn::SyncLink(icon),
+                ) => side_icon_state(icon, true, *active, *problem),
                 (Control::Buttons(buttons), Drawn::Buttons(drawn)) => {
                     for (b, (id, title, enabled)) in drawn.iter().zip(buttons) {
                         // set_label would replace a sponsor button's logo
@@ -2011,6 +2087,75 @@ fn set_unless_focused(entry: &gtk::Editable, value: &str) {
     let focused = entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN);
     if !focused && entry.text() != value {
         entry.set_text(value);
+    }
+}
+
+/// How a connection test went: a spinner while it runs, then an accent
+/// check mark or the orange warning sign before the text.
+struct TestStatus {
+    row: gtk::Box,
+    spinner: adw::Spinner,
+    passed: gtk::Image,
+    failed: gtk::Image,
+    label: gtk::Label,
+}
+
+impl TestStatus {
+    fn new() -> Self {
+        let spinner = adw::Spinner::new();
+        let passed = gtk::Image::builder()
+            .icon_name("emblem-ok-symbolic")
+            .css_classes(["accent"])
+            .build();
+        let failed = gtk::Image::builder()
+            .icon_name("dialog-warning-symbolic")
+            .css_classes(["warning"])
+            .build();
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .hexpand(true)
+            .build();
+        let row = gtk::Box::builder()
+            .spacing(GAP_S + 2)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        for w in [
+            spinner.upcast_ref::<gtk::Widget>(),
+            passed.upcast_ref(),
+            failed.upcast_ref(),
+            label.upcast_ref(),
+        ] {
+            row.append(w);
+        }
+        TestStatus {
+            row,
+            spinner,
+            passed,
+            failed,
+            label,
+        }
+    }
+
+    fn show(&self, state: Option<&TestState>) {
+        let text = match state {
+            None => "",
+            Some(TestState::Running) => "Testing…",
+            Some(TestState::Passed(t) | TestState::Failed(t)) => t,
+        };
+        self.label.set_label(text);
+        let running = state == Some(&TestState::Running);
+        self.spinner.set_visible(running);
+        self.passed
+            .set_visible(matches!(state, Some(TestState::Passed(_))));
+        self.failed
+            .set_visible(matches!(state, Some(TestState::Failed(_))));
+        if running {
+            self.label.add_css_class("dim-label");
+        } else {
+            self.label.remove_css_class("dim-label");
+        }
     }
 }
 

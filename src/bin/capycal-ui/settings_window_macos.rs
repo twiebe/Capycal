@@ -25,7 +25,7 @@ use objc2_foundation::{
 
 use crate::settings_view::{
     ButtonSpec, Choice, ChoiceIcon, ChoiceStyle, Control, EventPreview, FieldId, HeroImage,
-    PopupItem, SettingsInput, SettingsScreen, SettingsView, SidebarItem, steps_text,
+    PopupItem, SettingsInput, SettingsScreen, SettingsView, SidebarItem, TestState, steps_text,
 };
 use crate::text_window_macos::{button, focus};
 
@@ -672,6 +672,12 @@ enum Drawn {
     Choices(Vec<Option<Retained<CardButton>>>),
     Buttons(Vec<Retained<NSButton>>),
     Disclosure(Retained<NSButton>),
+    Test {
+        button: Retained<NSButton>,
+        status: TestStatus,
+    },
+    /// The icon, tinted like the sync's sidebar icon.
+    SyncLink(Retained<NSImageView>),
 }
 
 pub struct SettingsWindow {
@@ -1813,6 +1819,76 @@ impl SettingsWindow {
                     self.add(&row);
                 }
                 Drawn::Popup(popup)
+            }
+            Control::Test {
+                id,
+                title,
+                enabled,
+                state,
+            } => {
+                // How the test went on the left, so the button stays put
+                let status = TestStatus::new(self.mtm);
+                status.show(state.as_ref());
+                let button = self.pill_button(&(id.clone(), title.clone(), *enabled));
+                let row = NSStackView::new(self.mtm);
+                row.setAlignment(NSLayoutAttribute::CenterY);
+                row.setSpacing(GAP_L);
+                row.addView_inGravity(&status.row, NSStackViewGravity::Leading);
+                row.addView_inGravity(&button, NSStackViewGravity::Trailing);
+                self.add(&row);
+                Drawn::Test { button, status }
+            }
+            Control::SyncLink {
+                id,
+                name,
+                active,
+                problem,
+            } => {
+                // Icon, name and chevron, under a button as large as the row
+                let icon = symbol_view(self.mtm, sidebar_symbol(true));
+                icon.setContentTintColor(Some(&icon_tint(true, *active, *problem)));
+                let label = NSTextField::labelWithString(&NSString::from_str(name), self.mtm);
+                let chevron = symbol_view(self.mtm, "chevron.right");
+                chevron.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+                let row = NSStackView::new(self.mtm);
+                row.setAlignment(NSLayoutAttribute::CenterY);
+                row.setSpacing(GAP_M);
+                row.addView_inGravity(&icon, NSStackViewGravity::Leading);
+                row.addView_inGravity(&label, NSStackViewGravity::Leading);
+                row.addView_inGravity(&chevron, NSStackViewGravity::Trailing);
+                let button = self.push_button("", Tagged::Button(id.clone()));
+                button.setBordered(false);
+                accessibility_label(&button, &format!("Show sync {name}"));
+                button.setTranslatesAutoresizingMaskIntoConstraints(false);
+                row.addSubview(&button);
+                for (a, b) in [
+                    (button.leadingAnchor(), row.leadingAnchor()),
+                    (button.trailingAnchor(), row.trailingAnchor()),
+                ] {
+                    a.constraintEqualToAnchor(&b).setActive(true);
+                }
+                for (a, b) in [
+                    (button.topAnchor(), row.topAnchor()),
+                    (button.bottomAnchor(), row.bottomAnchor()),
+                ] {
+                    a.constraintEqualToAnchor(&b).setActive(true);
+                }
+                self.add(&row);
+                Drawn::SyncLink(icon)
+            }
+            Control::Empty(text) => {
+                // Nothing here yet, quietly: not a problem
+                let icon = symbol_view(self.mtm, sidebar_symbol(true));
+                icon.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+                let label = NSTextField::labelWithString(&NSString::from_str(text), self.mtm);
+                label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+                let row = NSStackView::new(self.mtm);
+                row.setAlignment(NSLayoutAttribute::CenterY);
+                row.setSpacing(GAP_M);
+                row.addView_inGravity(&icon, NSStackViewGravity::Center);
+                row.addView_inGravity(&label, NSStackViewGravity::Center);
+                self.add(&row);
+                Drawn::None
             }
             Control::Buttons(buttons) => {
                 let row = NSStackView::new(self.mtm);
@@ -2965,6 +3041,18 @@ impl SettingsWindow {
                         p.selectItemAtIndex(selected.map_or(-1, |s| s as isize));
                     }
                 }
+                (Control::Test { enabled, state, .. }, Drawn::Test { button, status }) => {
+                    button.setEnabled(*enabled);
+                    status.show(state.as_ref());
+                }
+                (
+                    Control::SyncLink {
+                        active, problem, ..
+                    },
+                    Drawn::SyncLink(icon),
+                ) => {
+                    icon.setContentTintColor(Some(&icon_tint(true, *active, *problem)));
+                }
                 (Control::Buttons(buttons), Drawn::Buttons(drawn)) => {
                     for (b, (id, title, enabled)) in drawn.iter().zip(buttons) {
                         // A sponsor button keeps its title next to its logo
@@ -3335,6 +3423,81 @@ impl Warning {
         self.label
             .setStringValue(&NSString::from_str(message.unwrap_or("")));
         self.row.setHidden(message.is_none());
+    }
+}
+
+/// How a connection test went: a spinner while it runs, then an accent
+/// check mark or the orange warning sign before the text.
+pub struct TestStatus {
+    row: Retained<NSStackView>,
+    spinner: Retained<NSProgressIndicator>,
+    passed: Retained<NSImageView>,
+    failed: Retained<NSImageView>,
+    label: Retained<NSTextField>,
+}
+
+impl TestStatus {
+    fn new(mtm: MainThreadMarker) -> Self {
+        let spinner = NSProgressIndicator::new(mtm);
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(objc2_app_kit::NSControlSize::Small);
+        spinner.setDisplayedWhenStopped(false);
+        let passed = symbol_view(mtm, "checkmark.circle.fill");
+        passed.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        let failed = symbol_view(mtm, "exclamationmark.triangle.fill");
+        failed.setContentTintColor(Some(&NSColor::systemOrangeColor()));
+        let label = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
+        // Wraps before it pushes the button
+        label.setContentCompressionResistancePriority_forOrientation(
+            100.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        let row = NSStackView::stackViewWithViews(
+            &NSArray::from_slice(&[
+                spinner.as_ref() as &NSView,
+                passed.as_ref(),
+                failed.as_ref(),
+                label.as_ref(),
+            ]),
+            mtm,
+        );
+        row.setSpacing(GAP_S + 2.0);
+        row.setAlignment(NSLayoutAttribute::CenterY);
+        TestStatus {
+            row,
+            spinner,
+            passed,
+            failed,
+            label,
+        }
+    }
+
+    fn show(&self, state: Option<&TestState>) {
+        let text = match state {
+            None => "",
+            Some(TestState::Running) => "Testing…",
+            Some(TestState::Passed(t) | TestState::Failed(t)) => t,
+        };
+        self.label.setStringValue(&NSString::from_str(text));
+        let running = state == Some(&TestState::Running);
+        self.spinner.setHidden(!running);
+        if running {
+            // SAFETY: a plain NSProgressIndicator method
+            unsafe { self.spinner.startAnimation(None) };
+        } else {
+            // SAFETY: as above
+            unsafe { self.spinner.stopAnimation(None) };
+        }
+        self.passed
+            .setHidden(!matches!(state, Some(TestState::Passed(_))));
+        self.failed
+            .setHidden(!matches!(state, Some(TestState::Failed(_))));
+        let color = if running {
+            NSColor::secondaryLabelColor()
+        } else {
+            NSColor::labelColor()
+        };
+        self.label.setTextColor(Some(&color));
     }
 }
 

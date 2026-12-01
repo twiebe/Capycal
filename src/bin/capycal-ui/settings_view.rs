@@ -195,6 +195,14 @@ pub struct SidebarItem {
     pub draft: bool,
 }
 
+/// How a connection test went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestState {
+    Running,
+    Passed(String),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
     /// The top of an entry: an icon, its title (a field when `name` names
@@ -334,6 +342,23 @@ pub enum Control {
     },
     /// Id, title, enabled.
     Buttons(Vec<(FieldId, String, bool)>),
+    /// A button that checks something, with how the check went left of it.
+    Test {
+        id: FieldId,
+        title: String,
+        enabled: bool,
+        state: Option<TestState>,
+    },
+    /// A sync that uses the account shown, as a row that opens it
+    /// (`id` is its `SidebarSync`). Tinted like its sidebar icon.
+    SyncLink {
+        id: FieldId,
+        name: String,
+        active: bool,
+        problem: bool,
+    },
+    /// A box with nothing in it yet: a quiet centered line, not a problem.
+    Empty(String),
     Disclosure {
         id: FieldId,
         label: String,
@@ -353,7 +378,9 @@ impl Control {
                 name: Some((id, _)),
                 ..
             }
-            | Control::Disclosure { id, .. } => Some(id),
+            | Control::Disclosure { id, .. }
+            | Control::Test { id, .. }
+            | Control::SyncLink { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -379,6 +406,9 @@ impl Control {
                 switch.as_ref().map(|s| &s.0)
             ),
             Control::Group(title) => format!("group {title}"),
+            Control::Test { id, .. } => format!("test {id:?}"),
+            Control::SyncLink { id, .. } => format!("sync link {id:?}"),
+            Control::Empty(_) => "empty".to_string(),
             Control::Stage { label, accent } => format!("stage {label} {accent}"),
             Control::Joint { id, .. } => format!("joint {id:?}"),
             Control::GroupEnd => "group end".to_string(),
@@ -743,7 +773,8 @@ pub struct SettingsScreen {
     /// What to select once the running save went through.
     after_save: Option<Selection>,
     error: Option<String>,
-    note: Option<String>,
+    /// The last connection test of the account (or wizard step) shown.
+    test: Option<TestState>,
     generation: u64,
     moves: u64,
     /// The selection a pending question was asked for; a confirmation
@@ -949,7 +980,7 @@ impl SettingsScreen {
             removing: None,
             after_save: None,
             error: None,
-            note: None,
+            test: None,
             generation: 0,
             moves: 0,
             asked_for: None,
@@ -1193,12 +1224,7 @@ impl SettingsScreen {
             .map(|n| SidebarItem {
                 selected: *selection == Selection::Sync(n.clone()),
                 active: self.settings.sync_enabled(&n),
-                problem: self
-                    .statuses
-                    .iter()
-                    .find(|s| s.name == n)
-                    .and_then(|s| sync_status(s, self.now))
-                    .is_some_and(|(_, problem)| problem),
+                problem: self.sync_problem(&n),
                 draft: *selection == Selection::Sync(n.clone()) && self.settings.dirty(),
                 name: n,
             })
@@ -1645,7 +1671,6 @@ impl SettingsScreen {
                 self.troubleshooting(name, controls);
             }
         }
-        self.status_lines(controls);
         self.save_footer(controls, form.original_name().is_some());
     }
 
@@ -2271,31 +2296,40 @@ impl SettingsScreen {
             enabled: true,
             suggestions: Vec::new(),
         });
-        controls.push(Control::Buttons(vec![(
-            FieldId::Test,
-            "Test Connection".to_string(),
-            !self.saving && !form.url().is_empty(),
-        )]));
+        controls.push(Control::Test {
+            id: FieldId::Test,
+            title: "Test Connection".to_string(),
+            enabled: !self.saving && !form.url().is_empty(),
+            state: self.test.clone(),
+        });
         controls.push(Control::GroupEnd);
         let used = form
             .original_name()
             .map(|n| self.settings.syncs_using(n))
             .unwrap_or_default();
-        controls.push(Control::Note(if used.is_empty() {
-            "Used by no sync.".to_string()
-        } else {
-            format!("Used by {}.", used.join(", "))
-        }));
-        self.status_lines(controls);
+        controls.push(Control::Group("Used by".to_string()));
+        if used.is_empty() {
+            controls.push(Control::Empty("No sync uses this account yet.".to_string()));
+        }
+        for name in used {
+            controls.push(Control::SyncLink {
+                id: FieldId::SidebarSync(name.clone()),
+                active: self.settings.sync_enabled(&name),
+                problem: self.sync_problem(&name),
+                name,
+            });
+        }
+        controls.push(Control::GroupEnd);
         self.save_footer(controls, form.original_name().is_some());
     }
 
-    /// Always the same three lines, empty when there is nothing to say, so
-    /// a message that comes or goes keeps the shape (and the focus).
-    /// A note such as a connection test's result; problems and saving
-    /// show in the footer.
-    fn status_lines(&self, controls: &mut Vec<Control>) {
-        controls.push(Control::Note(self.note.clone().unwrap_or_default()));
+    /// The last cycle of the sync `name` failed or had failed events.
+    fn sync_problem(&self, name: &str) -> bool {
+        self.statuses
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| sync_status(s, self.now))
+            .is_some_and(|(_, problem)| problem)
     }
 
     pub fn input(&mut self, input: SettingsInput) -> Vec<Reply> {
@@ -2551,7 +2585,7 @@ impl SettingsScreen {
         self.custom_fields = false;
         self.custom_interval = false;
         self.error = None;
-        self.note = None;
+        self.test = None;
     }
 
     /// A change of the selected form.
@@ -2854,7 +2888,7 @@ impl SettingsScreen {
     fn begin_save(&mut self, change: crate::settings::SettingsChange) -> Vec<Reply> {
         self.saving = true;
         self.error = None;
-        self.note = None;
+        self.test = None;
         vec![Reply::Send(Command::SaveSettings(change)), Reply::Show]
     }
 
@@ -2914,7 +2948,7 @@ impl SettingsScreen {
         };
         let (protocol, url, username, password) = form.test_credentials();
         let account = form.original_name().map(str::to_string);
-        self.note = Some("Testing…".to_string());
+        self.test = Some(TestState::Running);
         vec![
             Reply::Send(Command::TestAccount {
                 account,
@@ -2961,10 +2995,10 @@ impl SettingsScreen {
                 vec![Reply::Show]
             }
             Update::AccountTested(result) => {
-                self.note = Some(match result {
-                    Ok(1) => "Found 1 calendar".to_string(),
-                    Ok(n) => format!("Found {n} calendars"),
-                    Err(e) => format!("Test failed: {e}"),
+                self.test = Some(match result {
+                    Ok(1) => TestState::Passed("Connected, 1 calendar found".to_string()),
+                    Ok(n) => TestState::Passed(format!("Connected, {n} calendars found")),
+                    Err(e) => TestState::Failed(format!("Test failed: {e}")),
                 });
                 vec![Reply::Show]
             }
@@ -3076,7 +3110,7 @@ impl SettingsScreen {
         };
         self.generation += 1;
         self.error = None;
-        self.note = None;
+        self.test = None;
         self.wizard = Some(Wizard {
             step,
             first,
@@ -3393,11 +3427,12 @@ impl SettingsScreen {
                     enabled: true,
                     suggestions: Vec::new(),
                 });
-                controls.push(Control::Buttons(vec![(
-                    FieldId::Test,
-                    "Test".to_string(),
-                    !form.url().is_empty() && !self.saving,
-                )]));
+                controls.push(Control::Test {
+                    id: FieldId::Test,
+                    title: "Test".to_string(),
+                    enabled: !form.url().is_empty() && !self.saving,
+                    state: self.test.clone(),
+                });
                 form.build(&self.settings.account_names()).is_ok()
             }
             Step::Source | Step::Target => {
@@ -3514,12 +3549,11 @@ impl SettingsScreen {
             }
         };
         controls.push(Control::Error(self.error.clone().unwrap_or_default()));
-        let note = match (self.saving, &self.note) {
-            (true, _) => "Saving…".to_string(),
-            (false, Some(note)) => note.clone(),
-            (false, None) => String::new(),
-        };
-        controls.push(Control::Note(note));
+        controls.push(Control::Note(if self.saving {
+            "Saving…".to_string()
+        } else {
+            String::new()
+        }));
         let next = if wizard.step == Step::Name {
             "Create"
         } else {
@@ -3570,7 +3604,7 @@ impl SettingsScreen {
         };
         self.generation += 1;
         self.error = None;
-        self.note = None;
+        self.test = None;
     }
 
     /// The input of a running wizard; None for input it does not handle.
@@ -3653,7 +3687,7 @@ impl SettingsScreen {
             SettingsInput::Pressed(FieldId::Test) if step == Step::Account => {
                 let (protocol, url, username, password) =
                     self.wizard.as_ref()?.account.test_credentials();
-                self.note = Some("Testing…".to_string());
+                self.test = Some(TestState::Running);
                 Some(vec![
                     Reply::Send(Command::TestAccount {
                         account: None,
@@ -3669,7 +3703,7 @@ impl SettingsScreen {
                 self.wizard = None;
                 self.generation += 1;
                 self.error = None;
-                self.note = None;
+                self.test = None;
                 let back = self.wizard_return.take().unwrap_or(Selection::None);
                 if self.settings.first_start() {
                     self.select(Selection::None);
@@ -4047,6 +4081,7 @@ interval = "5m"
                     .chain(right)
                     .find(|(id, _, _)| *id == wanted)
                     .map(|(_, _, on)| *on),
+                Control::Test { id, enabled, .. } if *id == wanted => Some(*enabled),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no button {wanted:?}"))
@@ -5414,6 +5449,39 @@ interval = "5m"
     }
 
     #[test]
+    fn test_account_shows_its_syncs_as_links() {
+        let (mut s, _, _) = screen("used-by", CONFIG, false);
+        press(&mut s, FieldId::SidebarAccount("work".into()));
+        let view = s.current_view();
+        let start = view
+            .controls
+            .iter()
+            .position(|c| *c == Control::Group("Used by".into()))
+            .expect("a box of its own");
+        let links: Vec<&str> = view.controls[start + 1..]
+            .iter()
+            .take_while(|c| **c != Control::GroupEnd)
+            .map(|c| match c {
+                Control::SyncLink { id, name, .. } => {
+                    assert_eq!(*id, FieldId::SidebarSync(name.clone()));
+                    name.as_str()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(links, ["a-to-b", "c-to-b"]);
+        // A row opens its sync, like the sidebar
+        press(&mut s, FieldId::SidebarSync("c-to-b".into()));
+        assert_eq!(*s.settings.selection(), Selection::Sync("c-to-b".into()));
+        press(&mut s, FieldId::SidebarAccount("spare".into()));
+        assert!(
+            s.current_view()
+                .controls
+                .contains(&Control::Empty("No sync uses this account yet.".into()))
+        );
+    }
+
+    #[test]
     fn test_account_form_test_and_delete() {
         let (mut s, _, _) = screen("account", CONFIG, false);
         s.input(SettingsInput::Pressed(FieldId::SidebarAccount(
@@ -5424,14 +5492,36 @@ interval = "5m"
             find(&view, &FieldId::Password),
             Control::Text { secure: true, placeholder, .. } if placeholder == "Stored in the keychain"
         ));
+        let test_state = |s: &SettingsScreen| match find(&s.current_view(), &FieldId::Test) {
+            Control::Test { state, .. } => state.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(test_state(&s), None);
+        let before = s.current_view();
         let replies = s.input(SettingsInput::Pressed(FieldId::Test));
         assert!(replies.iter().any(|r| matches!(r, Reply::Send(Command::TestAccount { account: Some(a), password: None, .. }) if a == "work")));
+        assert_eq!(test_state(&s), Some(TestState::Running));
         s.update(&Update::AccountTested(Ok(3)), None);
-        assert!(
-            s.current_view()
-                .controls
-                .contains(&Control::Note("Found 3 calendars".into()))
+        assert_eq!(
+            test_state(&s),
+            Some(TestState::Passed("Connected, 3 calendars found".into()))
         );
+        s.update(&Update::AccountTested(Ok(1)), None);
+        assert_eq!(
+            test_state(&s),
+            Some(TestState::Passed("Connected, 1 calendar found".into()))
+        );
+        s.update(&Update::AccountTested(Err("401 Unauthorized".into())), None);
+        assert_eq!(
+            test_state(&s),
+            Some(TestState::Failed("Test failed: 401 Unauthorized".into()))
+        );
+        // The result comes and goes in place, next to its button
+        assert!(SettingsScreen::same_shape(&before, &s.current_view()));
+        // and stays with the account it was for
+        press(&mut s, FieldId::SidebarAccount("spare".into()));
+        assert_eq!(test_state(&s), None);
+        press(&mut s, FieldId::SidebarAccount("work".into()));
 
         s.input(SettingsInput::Pressed(FieldId::Delete));
         assert_eq!(
